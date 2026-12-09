@@ -1,0 +1,765 @@
+"""
+Digit bot engine (v6): the v5 strategy (Over 2 / Under 7 / Differs) turned into a
+controllable engine that reports everything as JSON-able events.
+
+It owns the Deriv connection and every order. The UI never sees the token.
+Run it through server.py:   python server.py          (demo account)
+                            python server.py --sim    (built-in simulator, no account)
+
+.env: DERIV_APP_ID, DERIV_PAT, and DERIV_ACCOUNT_ID_DEMO / DERIV_ACCOUNT_ID_REAL
+      (DERIV_ACCOUNT_ID is used for either mode if the specific one is absent;
+       the websocket URL path is still checked, so a demo account can never run
+       in real mode or the reverse).
+"""
+import asyncio
+import csv
+import json
+import os
+import random
+import time
+from collections import deque
+from urllib.parse import urlparse
+
+import requests
+import websockets
+from dotenv import load_dotenv
+
+API_BASE = "https://api.derivws.com"
+CONFIRM_PHRASE = "TRADE REAL"
+DURATION_TICKS = 1
+
+MARKETS = [  # (symbol, label, group, tick interval seconds)
+    ("1HZ100V", "Volatility 100 (1s)", "1s", 1), ("1HZ90V", "Volatility 90 (1s)", "1s", 1),
+    ("1HZ75V", "Volatility 75 (1s)", "1s", 1), ("1HZ50V", "Volatility 50 (1s)", "1s", 1),
+    ("1HZ30V", "Volatility 30 (1s)", "1s", 1), ("1HZ25V", "Volatility 25 (1s)", "1s", 1),
+    ("1HZ15V", "Volatility 15 (1s)", "1s", 1), ("1HZ10V", "Volatility 10 (1s)", "1s", 1),
+    ("R_100", "Volatility 100", "2s", 2), ("R_75", "Volatility 75", "2s", 2),
+    ("R_50", "Volatility 50", "2s", 2), ("R_25", "Volatility 25", "2s", 2),
+    ("R_10", "Volatility 10", "2s", 2),
+]
+SYMBOLS = [m[0] for m in MARKETS]
+TICK_INTERVAL = {m[0]: m[3] for m in MARKETS}
+
+DEFAULT_CONFIG = {
+    "stake": 0.35, "rec_mult": 2, "rec_rounds": 2,
+    "cooldown": 10, "loss_pause": 60, "max_trades": 50, "loss_limit": 10.0,
+    "rules": {"over2": {"on": True, "n": 6}, "under7": {"on": True, "n": 6},
+              "differs": {"on": True, "n": 4}},
+    "markets": {s: True for s in SYMBOLS},
+}
+# (min, max) for every numeric setting: the server refuses anything outside
+LIMITS = {"stake": (0.35, 50), "rec_mult": (1, 5), "rec_rounds": (0, 5),
+          "cooldown": (0, 600), "loss_pause": (0, 3600),
+          "max_trades": (1, 1000), "loss_limit": (0.5, 1000)}
+RULE_N_LIMITS = (2, 20)
+CONTRACTS = {"over2": ("DIGITOVER", "2"), "under7": ("DIGITUNDER", "7"),
+             "differs": ("DIGITDIFF", None)}
+SIM_UNAVAILABLE = {"1HZ15V", "1HZ30V", "1HZ90V"}
+
+
+def get_ws_url(mode: str) -> str:
+    account = (os.environ.get(f"DERIV_ACCOUNT_ID_{mode.upper()}")
+               or os.environ["DERIV_ACCOUNT_ID"])
+    r = requests.post(
+        f"{API_BASE}/trading/v1/options/accounts/{account}/otp",
+        headers={"Authorization": f"Bearer {os.environ['DERIV_PAT']}",
+                 "Deriv-App-ID": os.environ["DERIV_APP_ID"]},
+        timeout=15)
+    r.raise_for_status()
+    body = r.json()
+    url = body.get("url") or body.get("data", {}).get("url")
+    if not url or not urlparse(url).path.rstrip("/").endswith("/" + mode):
+        raise RuntimeError(
+            f"Refusing to connect: this account does not give a {mode.upper()} "
+            "websocket URL. Check the account ID in .env.")
+    return url
+
+
+def run_len(digits, key):
+    n = 0
+    for d in reversed(digits):
+        if key(d) != key(digits[-1]):
+            break
+        n += 1
+    return n
+
+
+def streaks_of(digits):
+    d = list(digits)
+    if not d:
+        return {"over2": 0, "under7": 0, "differs": 0}
+    last = d[-1]
+    return {"over2": run_len(d, lambda x: x <= 2) if last <= 2 else 0,
+            "under7": run_len(d, lambda x: x >= 7) if last >= 7 else 0,
+            "differs": run_len(d, lambda x: x)}
+
+
+def clean_patch(patch, cur):
+    """Validate a config patch. Returns (clean_patch, error)."""
+    out = {}
+    for k, v in patch.items():
+        if k in LIMITS:
+            try:
+                v = float(v)
+            except (TypeError, ValueError):
+                return None, f"{k}: not a number"
+            lo, hi = LIMITS[k]
+            if not lo <= v <= hi:
+                return None, f"{k}: must be between {lo} and {hi}"
+            out[k] = v if k in ("stake", "loss_limit", "rec_mult") else int(v)
+            if k in ("rec_mult",):
+                out[k] = float(v)
+        elif k == "rules":
+            rules = {}
+            for r, rv in (v or {}).items():
+                if r not in cur["rules"]:
+                    return None, f"unknown rule {r}"
+                new = {}
+                if "on" in rv:
+                    new["on"] = bool(rv["on"])
+                if "n" in rv:
+                    try:
+                        n = int(rv["n"])
+                    except (TypeError, ValueError):
+                        return None, f"{r}: streak must be a whole number"
+                    if not RULE_N_LIMITS[0] <= n <= RULE_N_LIMITS[1]:
+                        return None, f"{r}: streak must be {RULE_N_LIMITS[0]}-{RULE_N_LIMITS[1]}"
+                    new["n"] = n
+                rules[r] = new
+            out[k] = rules
+        elif k == "markets":
+            ms = {}
+            for s, on in (v or {}).items():
+                if s not in cur["markets"]:
+                    return None, f"unknown market {s}"
+                ms[s] = bool(on)
+            out[k] = ms
+        else:
+            return None, f"unknown setting {k}"
+    return out, None
+
+
+class Engine:
+    def __init__(self, emit, sim=False, sim_speed=1.0):
+        self._emit = emit
+        self.sim = sim
+        self.sim_speed = sim_speed
+        self.mode = "demo"
+        self.cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+        self.cfg_pending = {}
+        self.market_status = {s: "pending" for s in SYMBOLS}
+        self.hist = {s: deque(maxlen=400) for s in SYMBOLS}      # (epoch, quote)
+        self.digits = {s: deque(maxlen=100) for s in SYMBOLS}
+        self.pip = {s: 2 for s in SYMBOLS}
+        self.seq = {s: 0 for s in SYMBOLS}
+        self.last_trade = {s: 0.0 for s in SYMBOLS}
+        self.trades = deque(maxlen=300)                         # settled trades
+        self.logbuf = deque(maxlen=5000)
+        self.api = None
+        self.connected = False
+        self.rtt_ms = None
+        self.balance = None
+        self.currency = "USD"
+        self.req_id = 0
+        self.pending = {}
+        self._wake = asyncio.Event()
+        self._shutdown = False
+        self.position = None
+        self.reset_session(quiet=True)
+        self.running = False
+        self.halted = ""            # reason, empty when not halted
+
+    # ----------------------------------------------------------- plumbing
+    def emit(self, ev):
+        ev.setdefault("ts", time.time())
+        self._emit(ev)
+
+    def log(self, tag, text):
+        line = {"type": "log", "t": time.time(), "tag": tag, "text": text}
+        self.logbuf.append(line)
+        self.emit(dict(line))
+
+    def reset_session(self, quiet=False):
+        self.pnl = 0.0
+        self.n_trades = 0
+        self.wins = 0
+        self.losses = 0
+        self.peak = 0.0
+        self.max_dd = 0.0
+        self.best = None
+        self.worst = None
+        self.per_rule = {r: {"trades": 0, "wins": 0, "pnl": 0.0} for r in CONTRACTS}
+        self.stale = 0
+        self.delays = []
+        self.paused_until = 0.0
+        self.recovery_left = 0
+        self.busy = False
+        self.trades.clear()
+        if not quiet:
+            self.emit_all_trades()
+
+    def emit_all_trades(self):
+        self.emit({"type": "trades", "trades": list(self.trades)})
+
+    def status(self):
+        if self.halted:
+            return "HALTED"
+        if not self.running:
+            return "STOPPING" if self.busy else "STOPPED"
+        if time.time() < self.paused_until:
+            return "PAUSED"
+        if self.recovery_left:
+            return "RECOVERY"
+        return "RUNNING"
+
+    def stats(self):
+        n = self.n_trades
+        return {"trades": n, "wins": self.wins, "losses": self.losses,
+                "pnl": round(self.pnl, 2), "max_dd": round(self.max_dd, 2),
+                "best": self.best, "worst": self.worst,
+                "per_rule": self.per_rule, "stale": self.stale,
+                "avg_delay_ms": round(sum(self.delays) / len(self.delays)) if self.delays else None}
+
+    def state(self):
+        return {"type": "state", "status": self.status(), "halted": self.halted,
+                "mode": self.mode, "sim": self.sim, "connected": self.connected,
+                "balance": self.balance, "currency": self.currency,
+                "pnl": round(self.pnl, 2), "trades": self.n_trades,
+                "max_trades": self.cfg["max_trades"],
+                "loss_used": round(max(0.0, -self.pnl), 2),
+                "loss_limit": self.cfg["loss_limit"],
+                "paused_until": self.paused_until, "recovery_left": self.recovery_left,
+                "rec_rounds": self.cfg["rec_rounds"], "busy": self.busy,
+                "position": self.position, "rtt_ms": self.rtt_ms,
+                "stats": self.stats(), "cfg_pending": bool(self.cfg_pending)}
+
+    def push_state(self):
+        self.emit(self.state())
+
+    def markets_event(self):
+        return {"type": "markets", "status": self.market_status}
+
+    def snapshot(self):
+        return {"type": "snapshot", "state": self.state(), "config": self.cfg,
+                "markets": [{"sym": s, "name": n, "group": g} for s, n, g, _ in MARKETS],
+                "market_status": self.market_status,
+                "hist": {s: list(self.hist[s])[-200:] for s in SYMBOLS},
+                "digits": {s: list(self.digits[s]) for s in SYMBOLS},
+                "pip": self.pip,
+                "streaks": {s: streaks_of(self.digits[s]) for s in SYMBOLS},
+                "trades": list(self.trades),
+                "log": list(self.logbuf)[-600:]}
+
+    # ----------------------------------------------------------- commands
+    def alert(self, level, text):
+        self.emit({"type": "alert", "level": level, "text": text})
+
+    def halt(self, reason, level="halt"):
+        if self.halted:
+            return
+        self.halted = reason
+        self.running = False
+        self.log("HALT", reason)
+        self.alert(level, reason)
+        self.push_state()
+
+    def cmd_start(self):
+        if not self.connected:
+            return self.log("ERROR", "cannot start: not connected to Deriv")
+        if not any(self.cfg["markets"][s] and self.market_status[s] == "ok" for s in SYMBOLS):
+            return self.log("ERROR", "cannot start: no tradable market selected")
+        if self.running:
+            return self.log("INFO", "already running")
+        if self.halted:
+            self.halted = ""
+            self.reset_session()
+            self.log("INFO", "NEW SESSION: counters reset after the previous halt")
+        self.running = True
+        self.log("INFO", f"START ({self.mode.upper()}) stake {self.cfg['stake']:.2f}")
+        self.push_state()
+        self.emit({"type": "stats", "stats": self.stats()})
+
+    def cmd_stop(self):
+        if not self.running:
+            return self.log("INFO", "already stopped")
+        self.running = False
+        self.log("INFO", "STOP: finishing the open trade, then idle" if self.busy
+                 else "STOP: no new trades")
+        self.push_state()
+
+    def cmd_kill(self):
+        self.running = False
+        if not self.halted:
+            self.halted = "KILL switch pressed"
+            self.alert("halt", "KILL switch: no new orders will be sent")
+        self.log("HALT", "KILL: no new orders. An already-bought contract still settles on its own")
+        self.push_state()
+
+    def set_config(self, patch):
+        clean, err = clean_patch(patch, self.cfg)
+        if err:
+            self.log("ERROR", f"config refused: {err}")
+            return False
+        if self.busy:
+            for k, v in clean.items():
+                if isinstance(v, dict):
+                    self.cfg_pending.setdefault(k, {})
+                    for kk, vv in v.items():
+                        if isinstance(vv, dict):
+                            self.cfg_pending[k].setdefault(kk, {}).update(vv)
+                        else:
+                            self.cfg_pending[k][kk] = vv
+                else:
+                    self.cfg_pending[k] = v
+            self.log("INFO", "config queued: applies when the open trade settles")
+            self.push_state()
+            return True
+        self._apply(clean)
+        return True
+
+    def _apply(self, clean):
+        for k, v in clean.items():
+            if isinstance(v, dict):
+                for kk, vv in v.items():
+                    if isinstance(vv, dict):
+                        self.cfg[k][kk].update(vv)
+                    else:
+                        self.cfg[k][kk] = vv
+            else:
+                self.cfg[k] = v
+        self.emit({"type": "config", "config": self.cfg})
+        self.log("INFO", "config updated: " + ", ".join(clean.keys()))
+        self.push_state()
+
+    def set_mode(self, mode, confirm=""):
+        if mode not in ("demo", "real"):
+            return self.log("ERROR", "mode must be demo or real")
+        if mode == self.mode:
+            return
+        if self.busy:
+            return self.log("ERROR", "cannot switch mode while a contract is open")
+        if mode == "real":
+            if self.sim:
+                return self.log("ERROR", "the simulator is demo only")
+            if confirm != CONFIRM_PHRASE:
+                return self.log("ERROR", f"real mode refused: confirmation text must be {CONFIRM_PHRASE}")
+        self.running = False
+        self.halted = ""
+        self.mode = mode
+        self.reset_session()
+        self.connected = False
+        self.log("INFO", f"MODE -> {mode.upper()}: reconnecting")
+        self.push_state()
+        self._wake.set()      # drop the current connection, supervisor reconnects
+
+    # ------------------------------------------------------------ session
+    def log_file(self):
+        return f"trades_{'sim' if self.sim else self.mode}.csv"
+
+    def write_trade(self, row):
+        try:
+            f = self.log_file()
+            new = not os.path.exists(f)
+            with open(f, "a", newline="") as fh:
+                w = csv.writer(fh)
+                if new:
+                    w.writerow(["time", "symbol", "rule", "barrier", "contract",
+                                "stake", "profit", "latency_ms", "ticks_late"])
+                w.writerow(row)
+        except OSError as e:
+            self.log("ERROR", f"trade log write failed: {e}")
+
+    async def supervisor(self):
+        load_dotenv()
+        asyncio.create_task(self.heartbeat())
+        while not self._shutdown:
+            self._wake.clear()
+            try:
+                await self.session()
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                self.log("ERROR", f"connection problem: {e}")
+            was = self.connected
+            self.connected = False
+            if self.running and self.busy:
+                self.halt("Connection lost with a contract open: outcome unknown, check Deriv", "unknown")
+            elif self.running:
+                self.running = False
+                self.log("CONN", "connection lost: trading stopped")
+            if was:
+                self.alert("conn", "Connection to Deriv lost, retrying")
+            self.push_state()
+            try:
+                await asyncio.wait_for(self._wake.wait(), timeout=5)
+            except asyncio.TimeoutError:
+                pass
+
+    async def heartbeat(self):
+        while True:
+            await asyncio.sleep(2)
+            self.push_state()
+
+    async def session(self):
+        if self.sim:
+            self.api = SimApi(self)
+        else:
+            url = await asyncio.to_thread(get_ws_url, self.mode)
+            ws = await websockets.connect(url)
+            self.api = RealApi(self, ws)
+        api = self.api
+        reader = asyncio.create_task(api.reader())
+        waker = asyncio.create_task(self._wake.wait())
+        try:
+            await self.startup(api)
+            self.connected = True
+            self.log("INFO", f"connected: {'SIMULATOR' if self.sim else self.mode.upper()} "
+                             f"balance {self.balance} {self.currency}")
+            self.push_state()
+            await asyncio.wait({reader, waker}, return_when=asyncio.FIRST_COMPLETED)
+            if reader.done() and not waker.done():
+                reader.result()
+                raise RuntimeError("connection closed")
+        finally:
+            for t in (reader, waker):
+                t.cancel()
+            await api.close()
+
+    async def refresh_balance(self):
+        b = (await self.api.send({"balance": 1}))["balance"]
+        if isinstance(b, dict):
+            self.balance = b.get("balance")
+            self.currency = b.get("currency", self.currency)
+        else:
+            self.balance = b
+        return self.balance
+
+    async def startup(self, api):
+        await self.refresh_balance()
+        self.market_status = {s: "pending" for s in SYMBOLS}
+        self.emit(self.markets_event())
+
+        async def check(symbol):     # proposals are quotes only, nothing is bought
+            try:
+                for ctype, barrier in (("DIGITOVER", "2"), ("DIGITUNDER", "7"), ("DIGITDIFF", "0")):
+                    await api.send({"proposal": 1, "amount": self.cfg["stake"], "basis": "stake",
+                                    "contract_type": ctype, "currency": self.currency,
+                                    "duration": DURATION_TICKS, "duration_unit": "t",
+                                    "underlying_symbol": symbol, "barrier": barrier})
+                self.market_status[symbol] = "ok"
+            except Exception as e:
+                self.market_status[symbol] = "unavailable"
+                self.log("INFO", f"{symbol} unavailable for digit contracts: {e}")
+        await asyncio.gather(*(check(s) for s in SYMBOLS))
+        self.emit(self.markets_event())
+        for s in SYMBOLS:
+            await api.subscribe(s)
+
+    # -------------------------------------------------------------- ticks
+    def on_tick(self, tick):
+        symbol = tick["symbol"]
+        if symbol not in self.digits:
+            return
+        if "pip_size" not in tick:
+            return self.halt("No pip_size in tick: cannot read the last digit safely")
+        pip = int(tick["pip_size"])
+        quote = float(tick["quote"])
+        digit = int(f"{quote:.{pip}f}"[-1])     # keep trailing zeros: 123.40 -> 0
+        epoch = tick.get("epoch") or int(time.time())
+        self.pip[symbol] = pip
+        self.digits[symbol].append(digit)
+        self.hist[symbol].append((epoch, quote))
+        self.seq[symbol] += 1
+        st = streaks_of(self.digits[symbol])
+        self.emit({"type": "tick", "symbol": symbol, "quote": quote, "digit": digit,
+                   "epoch": epoch, "pip": pip, "streaks": st})
+
+        d = list(self.digits[symbol])
+        rules = self.cfg["rules"]
+        for r, key in (("over2", "low"), ("under7", "high")):     # near-fire lines only
+            if rules[r]["on"] and st[r] == rules[r]["n"] - 1 and self.is_active(symbol):
+                self.log("TICK", f"{symbol:<8} digit {digit}   streak({key}) {st[r]}/{rules[r]['n']}")
+        signals = []
+        for r in CONTRACTS:
+            if rules[r]["on"] and st[r] == rules[r]["n"]:    # "==" so it fires once
+                signals.append(r)
+        if not signals:
+            return
+        for r in signals:
+            self.emit({"type": "signal", "symbol": symbol, "rule": r})
+        if self.recovery_left:
+            signals = [r for r in signals if r != "differs"]
+        now = time.time()
+        if (not signals or not self.running or self.busy or self.halted
+                or not self.is_active(symbol) or now < self.paused_until
+                or now - self.last_trade[symbol] < self.cfg["cooldown"]):
+            return
+        rule = signals[0]
+        ctype, barrier = CONTRACTS[rule]
+        barrier = barrier if barrier is not None else str(digit)
+        n = rules[rule]["n"]
+        self.log("SIGNAL", f"{symbol:<8} {rule} ({n} in a row: {','.join(map(str, d[-n:]))})")
+        self.busy = True
+        self.push_state()
+        asyncio.create_task(self.trade(symbol, rule, ctype, barrier))
+
+    def is_active(self, symbol):
+        return self.cfg["markets"][symbol] and self.market_status[symbol] == "ok"
+
+    # -------------------------------------------------------------- trade
+    async def trade(self, symbol, rule, ctype, barrier):
+        bought = False
+        recovering = self.recovery_left > 0
+        stake = round(self.cfg["stake"] * (self.cfg["rec_mult"] if recovering else 1), 2)
+        seen, started = self.seq[symbol], time.monotonic()
+        try:
+            req = {"proposal": 1, "amount": stake, "basis": "stake", "contract_type": ctype,
+                   "currency": self.currency, "duration": DURATION_TICKS, "duration_unit": "t",
+                   "underlying_symbol": symbol, "barrier": barrier}
+            prop = (await self.api.send(req))["proposal"]
+            self.log("QUOTE", f"{ctype} barrier {barrier} stake {stake:.2f}")
+            if self.seq[symbol] != seen:
+                self.stale += 1
+                self.log("SKIP", f"{symbol} stale: new tick during quote")
+                return
+            if not self.running:     # STOP or KILL arrived while quoting: buy nothing
+                self.log("SKIP", f"{symbol} order cancelled: bot no longer running")
+                return
+            bought = True        # from here an error means unknown outcome
+            buy = await self.api.send({"buy": prop["id"], "price": stake})
+            cid = buy["buy"]["contract_id"]
+            start_t = buy["buy"].get("start_time") or buy["buy"].get("purchase_time") or time.time()
+            latency = round((time.monotonic() - started) * 1000)
+            self.delays.append(latency)
+            late = self.seq[symbol] - seen
+            self.last_trade[symbol] = time.time()
+            entry_e, entry_q = (self.hist[symbol][-1] if self.hist[symbol] else (time.time(), 0))
+            self.log("BUY", f"contract {cid}  latency {latency}ms")
+            self.position = {"symbol": symbol, "rule": rule, "contract": ctype,
+                             "barrier": barrier, "stake": stake, "recovery": recovering,
+                             "started": time.time(), "est_s": TICK_INTERVAL[symbol] + 1,
+                             "contract_id": cid}
+            self.push_state()
+            for _ in range(30):
+                await asyncio.sleep(1)
+                c = (await self.api.send({"proposal_open_contract": 1,
+                                          "contract_id": cid}))["proposal_open_contract"]
+                if c.get("is_sold"):
+                    profit = float(c["profit"])
+                    exit_e, exit_q, src = self.exit_tick(symbol, c, start_t)
+                    self.check_settlement(symbol, ctype, barrier, profit, c, exit_q, src)
+                    self.settle(symbol, rule, ctype, barrier, cid, stake, profit, latency,
+                                late, recovering, entry_e, entry_q, exit_e, exit_q)
+                    break
+            else:
+                return self.halt(f"Contract {cid} unsettled after 30s: check Deriv", "unknown")
+            try:
+                await self.refresh_balance()
+            except Exception:
+                pass
+            if not self.halted:
+                if self.n_trades >= self.cfg["max_trades"]:
+                    self.halt("Max trades per session reached")
+                else:
+                    nxt = self.cfg["stake"] * (self.cfg["rec_mult"] if self.recovery_left else 1)
+                    if self.pnl - nxt < -self.cfg["loss_limit"]:
+                        self.halt("Session loss limit reached")
+        except Exception as e:
+            if bought:
+                self.halt(f"Outcome unknown, check the Deriv statement: {e}", "unknown")
+            else:
+                self.log("ERROR", f"proposal failed: {e}")
+        finally:
+            self.busy = False
+            self.position = None
+            if self.cfg_pending:
+                pend, self.cfg_pending = self.cfg_pending, {}
+                self._apply(pend)
+            self.push_state()
+            self.emit({"type": "stats", "stats": self.stats()})
+
+    def exit_tick(self, symbol, c, start_t):
+        """The tick the contract settled on. Deriv's poc often omits exit_tick for a sold
+        1-tick contract, and the latest tick at poll time is NOT the settlement tick, so
+        fall back to the first tick of our own stream after the contract started."""
+        for qk, tk in (("exit_tick", "exit_tick_time"), ("sell_spot", "sell_spot_time")):
+            if c.get(qk) is not None:
+                return (c.get(tk) or time.time(), float(c[qk]), "deriv")
+        for e, q in self.hist[symbol]:
+            if e > start_t:
+                return e, q, "stream"
+        return None, 0.0, "none"
+
+    def check_settlement(self, symbol, ctype, barrier, profit, c, exit_q, src):
+        """Cross-check Deriv's verdict with our own reading of the exit digit."""
+        if src == "none":
+            return self.log("INFO", f"settlement check skipped: no exit tick. poc keys: {sorted(c)}")
+        pip, b = self.pip[symbol], int(barrier)
+        d = int(f"{exit_q:.{pip}f}"[-1])
+        ours = {"DIGITOVER": d > b, "DIGITUNDER": d < b, "DIGITDIFF": d != b}[ctype]
+        if ours == (profit > 0):
+            self.log("INFO", f"settlement check ok ({src} tick): exit digit {d} vs barrier {barrier}")
+        elif src == "deriv":
+            self.log("ERROR", f"settlement MISMATCH: Deriv exit digit {d} vs barrier {barrier} "
+                              f"but paid {profit:+.2f}: check the digit reading")
+        else:
+            self.log("INFO", f"stream tick digit {d} disagrees with Deriv's result for barrier {barrier}: "
+                             f"tick alignment is approximate. poc keys: {sorted(c)}")
+
+    def settle(self, symbol, rule, ctype, barrier, cid, stake, profit, latency, late,
+               recovering, entry_e, entry_q, exit_e, exit_q):
+        self.pnl += profit
+        self.n_trades += 1
+        win = profit > 0
+        self.wins += win
+        self.losses += not win
+        self.peak = max(self.peak, self.pnl)
+        self.max_dd = max(self.max_dd, self.peak - self.pnl)
+        self.best = profit if self.best is None else max(self.best, profit)
+        self.worst = profit if self.worst is None else min(self.worst, profit)
+        pr = self.per_rule[rule]
+        pr["trades"] += 1
+        pr["wins"] += win
+        pr["pnl"] = round(pr["pnl"] + profit, 2)
+        was_recovering = recovering
+        if recovering:
+            self.recovery_left -= 1
+        elif profit < 0:
+            self.recovery_left = self.cfg["rec_rounds"]
+        trade = {"id": cid, "symbol": symbol, "rule": rule, "contract": ctype,
+                 "barrier": barrier, "stake": stake, "profit": profit, "win": win,
+                 "recovery": was_recovering, "entry_epoch": entry_e, "entry_quote": entry_q,
+                 "exit_epoch": exit_e, "exit_quote": exit_q, "closed": time.time()}
+        self.trades.append(trade)
+        self.write_trade([time.strftime("%F %T"), symbol, rule, barrier, cid, stake,
+                          profit, latency, late])
+        self.emit({"type": "trade", "trade": trade})
+        self.log("WIN" if win else "LOSS",
+                 f"{profit:+.2f}  session {self.pnl:+.2f}  trades {self.n_trades}")
+        if profit < 0 and self.cfg["loss_pause"]:
+            self.paused_until = time.time() + self.cfg["loss_pause"]
+            self.log("PAUSE", f"loss pause {self.cfg['loss_pause']}s")
+        if profit < 0 and not was_recovering and self.cfg["rec_rounds"]:
+            self.log("RECOVER", f"next {self.cfg['rec_rounds']} trades Over/Under only "
+                                f"stake {self.cfg['stake'] * self.cfg['rec_mult']:.2f}")
+
+
+class RealApi:
+    def __init__(self, eng, ws):
+        self.e, self.ws = eng, ws
+
+    async def send(self, payload):
+        e = self.e
+        e.req_id += 1
+        rid = payload["req_id"] = e.req_id
+        fut = asyncio.get_running_loop().create_future()
+        e.pending[rid] = fut
+        t0 = time.monotonic()
+        try:
+            await self.ws.send(json.dumps(payload))
+            resp = await asyncio.wait_for(fut, timeout=15)
+        finally:
+            e.pending.pop(rid, None)
+        e.rtt_ms = round((time.monotonic() - t0) * 1000)
+        if "error" in resp:
+            err = resp["error"]
+            raise RuntimeError(err.get("message", err) if isinstance(err, dict) else err)
+        return resp
+
+    async def subscribe(self, symbol):
+        self.e.req_id += 1
+        await self.ws.send(json.dumps({"ticks": symbol, "subscribe": 1, "req_id": self.e.req_id}))
+
+    async def reader(self):
+        e = self.e
+        async for raw in self.ws:
+            msg = json.loads(raw)
+            if msg.get("msg_type") == "tick":
+                if "error" in msg:
+                    e.halt(f"Tick error: {msg['error']}")
+                    return
+                e.on_tick(msg["tick"])
+            else:
+                fut = e.pending.get(msg.get("req_id"))
+                if fut and not fut.done():
+                    fut.set_result(msg)
+
+    async def close(self):
+        await self.ws.close()
+
+
+class SimApi:
+    """Offline stand-in for Deriv: random digits with some streaks, fake quotes.
+    Lets you try the UI without an account. Never touches the network."""
+
+    def __init__(self, eng):
+        self.e = eng
+        self.props, self.contracts, self.cid = {}, {}, 8800
+        self.tasks = []
+        self.price = {s: random.uniform(900, 1100) for s in SYMBOLS}
+        self.pending_sub = []
+
+    async def send(self, p):
+        e = self.e
+        t0 = time.monotonic()
+        await asyncio.sleep(random.uniform(0.08, 0.25) / max(e.sim_speed, 0.2))
+        e.rtt_ms = round((time.monotonic() - t0) * 1000 * max(e.sim_speed, 0.2))
+        if "balance" in p:
+            return {"balance": {"balance": round(10000 + e.pnl, 2), "currency": "USD"}}
+        if "proposal" in p:
+            if p["underlying_symbol"] in SIM_UNAVAILABLE:
+                raise RuntimeError("Contract type not offered on this market (simulated)")
+            pid = f"sim{len(self.props)}"
+            self.props[pid] = p
+            return {"proposal": {"id": pid, "ask_price": p["amount"]}}
+        if "buy" in p:
+            self.cid += 1
+            pr = self.props[p["buy"]]
+            self.contracts[self.cid] = (pr, e.seq[pr["underlying_symbol"]])
+            return {"buy": {"contract_id": self.cid}}
+        if "proposal_open_contract" in p:
+            pr, seq0 = self.contracts[p["contract_id"]]
+            s = pr["underlying_symbol"]
+            if e.seq[s] <= seq0:
+                return {"proposal_open_contract": {"is_sold": 0}}
+            d = e.digits[s][-1]
+            b = pr["barrier"]
+            ct = pr["contract_type"]
+            win = ((ct == "DIGITOVER" and d > int(b)) or (ct == "DIGITUNDER" and d < int(b))
+                   or (ct == "DIGITDIFF" and d != int(b)))
+            prob = 0.9 if ct == "DIGITDIFF" else 0.7
+            profit = round(pr["amount"] * (0.95 / prob - 1), 2) if win else -pr["amount"]
+            ep, q = e.hist[s][-1]
+            return {"proposal_open_contract": {"is_sold": 1, "profit": profit,
+                                               "exit_tick": q, "exit_tick_time": ep}}
+        raise RuntimeError("unsupported simulated request")
+
+    async def subscribe(self, symbol):
+        self.tasks.append(asyncio.create_task(self.feed(symbol)))
+
+    async def feed(self, s):
+        e, prev = self.e, 5
+        scale = 0.02
+        await asyncio.sleep(random.random())
+        while True:
+            await asyncio.sleep(TICK_INTERVAL[s] / e.sim_speed)
+            self.price[s] += random.gauss(0, scale * self.price[s] / 10)
+            u = random.random()
+            if u < 0.15 and prev <= 2:
+                d = random.randint(0, 2)
+            elif u < 0.30 and prev >= 7:
+                d = random.randint(7, 9)
+            elif u < 0.38:
+                d = prev
+            else:
+                d = random.randint(0, 9)
+            prev = d
+            q = int(self.price[s] * 10) / 10 + d / 100
+            e.on_tick({"symbol": s, "quote": q, "pip_size": 2, "epoch": int(time.time())})
+
+    async def reader(self):
+        await asyncio.Event().wait()
+
+    async def close(self):
+        for t in self.tasks:
+            t.cancel()
