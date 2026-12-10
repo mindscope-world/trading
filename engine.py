@@ -28,7 +28,8 @@ API_BASE = "https://api.derivws.com"
 CONFIRM_PHRASE = "TRADE REAL"
 DURATION_TICKS = 1
 SAVE_TICKS = 2000
-RECONNECT_WAIT = 15      # seconds between automatic reconnect attempts
+KEEPALIVE_SEC = 30       # Deriv closes a connection after ~2 min without a client message
+RECONNECT_WAIT = 5       # seconds before an automatic reconnect (doubles after each failed attempt, max 60)
 
 MARKETS = [  # (symbol, label, group, tick interval seconds)
     ("1HZ100V", "Volatility 100 (1s)", "1s", 1), ("1HZ90V", "Volatility 90 (1s)", "1s", 1),
@@ -169,6 +170,9 @@ class Engine:
         self.position = None
         self._conn_at = self._last_msg = time.time()
         self._max_lag = 0.0
+        self._verified = False      # markets already quote-checked on this account (skip on reconnect)
+        self._fails = 0             # consecutive failed connection attempts
+        self._resume = False        # set when a drop stops trading; cleared by STOP/KILL/halt/mode switch
         self.reset_session(quiet=True)
         self.running = False
         self.halted = ""            # reason, empty when not halted
@@ -321,12 +325,14 @@ class Engine:
         if not self.running:
             return self.log("INFO", "already stopped")
         self.running = False
+        self._resume = False
         self.log("INFO", "STOP: finishing the open trade, then idle" if self.busy
                  else "STOP: no new trades")
         self.push_state()
 
     def cmd_kill(self):
         self.running = False
+        self._resume = False
         if not self.halted:
             self.halted = "KILL switch pressed"
             self.alert("halt", "KILL switch: no new orders will be sent")
@@ -382,6 +388,8 @@ class Engine:
             if confirm != CONFIRM_PHRASE:
                 return self.log("ERROR", f"real mode refused: confirmation text must be {CONFIRM_PHRASE}")
         self.running = False
+        self._resume = False
+        self._verified = False      # a different account may offer different markets
         self.halted = ""
         self.mode = mode
         self.reset_session()
@@ -425,18 +433,26 @@ class Engine:
                          f"close frame received={getattr(e, 'rcvd', None)} sent={getattr(e, 'sent', None)}")
             was = self.connected
             self.connected = False
-            if self.running and self.busy:
-                self.halt("Connection lost with a contract open: outcome unknown, check Deriv", "unknown")
+            self._fails = 0 if was else min(self._fails + 1, 4)
+            if self.busy:
+                # a contract may be open: its trade task looks it up again after the reconnect
+                # (and halts only if it cannot). Nothing new is sent meanwhile.
+                if self.running:
+                    self.running = False
+                    self._resume = True
+                self.log("CONN", "connection lost while a trade was in progress: will look the contract up after reconnect")
             elif self.running:
                 self.running = False
-                self.log("CONN", "connection lost: trading stopped")
+                self._resume = True
+                self.log("CONN", "connection lost: trading stopped, will resume after reconnect")
             if was:
                 self.alert("conn", "Connection to Deriv lost, retrying")
             self.push_state()
             try:
-                # >=15 s before an automatic reconnect re-sends the 39 startup quotes, so two
-                # reconnects never stack in one rate-limit window. A mode switch wakes it at once.
-                await asyncio.wait_for(self._wake.wait(), timeout=RECONNECT_WAIT)
+                # A reconnect no longer re-sends the 39 startup quotes, so a short wait is safe.
+                # Failed attempts back off (5, 10, 20, 40, 60 s). A mode switch wakes it at once.
+                await asyncio.wait_for(self._wake.wait(),
+                                       timeout=min(RECONNECT_WAIT * 2 ** self._fails, 60))
             except asyncio.TimeoutError:
                 pass
 
@@ -462,20 +478,37 @@ class Engine:
         api = self.api
         reader = asyncio.create_task(api.reader())
         waker = asyncio.create_task(self._wake.wait())
+        keeper = asyncio.create_task(self._keepalive(api))
         try:
             await self.startup(api)
             self.connected = True
             self.log("INFO", f"connected: {'SIMULATOR' if self.sim else self.mode.upper()} "
                              f"balance {self.balance} {self.currency}")
+            if self._resume:
+                self._resume = False
+                if not self.halted and not self._shutdown:
+                    self.running = True
+                    self.log("CONN", "reconnected: trading RESUMED (limits unchanged)")
             self.push_state()
             await asyncio.wait({reader, waker}, return_when=asyncio.FIRST_COMPLETED)
             if reader.done() and not waker.done():
                 reader.result()
                 raise RuntimeError("connection closed")
         finally:
-            for t in (reader, waker):
+            for t in (reader, waker, keeper):
                 t.cancel()
             await api.close()
+
+    async def _keepalive(self, api):
+        """Deriv drops a connection that has sent nothing for about 2 minutes (tested: cuts at
+        ~121 s with no client message, none with a ping every 30 s). A ping every 30 s keeps
+        it open. A failed ping is ignored: a dead connection is the reader's job to report."""
+        while True:
+            await asyncio.sleep(KEEPALIVE_SEC)
+            try:
+                await api.send({"ping": 1})
+            except Exception:
+                pass
 
     async def _refresh_quietly(self):
         try:
@@ -498,7 +531,9 @@ class Engine:
         for s_ in SYMBOLS:       # a reconnect leaves a gap: never join old digits to new ones
             self.digits[s_].clear()
             self.hist[s_].clear()
-        self.market_status = {s: "pending" for s in SYMBOLS}
+        if not self._verified:
+            self.market_status = {s: "pending" for s in SYMBOLS}
+        todo = [s for s in SYMBOLS if not self._verified or self.market_status[s] != "ok"]
         self.emit(self.markets_event())
 
         gate = asyncio.Semaphore(3)      # 13 x 3 quotes at once can hit Deriv's rate limit
@@ -515,7 +550,8 @@ class Engine:
             except Exception as e:
                 self.market_status[symbol] = "unavailable"
                 self.log("INFO", f"{symbol} unavailable for digit contracts: {e}")
-        await asyncio.gather(*(check(s) for s in SYMBOLS))
+        await asyncio.gather(*(check(s) for s in todo))
+        self._verified = True
         self.emit(self.markets_event())
         for s in SYMBOLS:
             await api.subscribe(s)
@@ -605,10 +641,26 @@ class Engine:
                              "started": time.time(), "est_s": TICK_INTERVAL[symbol] + 1,
                              "contract_id": cid}
             self.push_state()
-            for _ in range(30):
+            deadline = time.monotonic() + 30
+            while True:
+                if time.monotonic() > deadline:
+                    return self.halt(f"Contract {cid} unsettled after 30s: check Deriv", "unknown")
                 await asyncio.sleep(1)
-                c = (await self.api.send({"proposal_open_contract": 1,
-                                          "contract_id": cid}))["proposal_open_contract"]
+                api = self.api
+                try:
+                    c = (await api.send({"proposal_open_contract": 1,
+                                         "contract_id": cid}))["proposal_open_contract"]
+                except RuntimeError:
+                    raise            # Deriv answered with an error: handled below, as before
+                except Exception as ex:      # connection trouble (timeout / closed socket)
+                    self.log("CONN", f"connection lost with contract {cid} open "
+                                     f"({type(ex).__name__}): waiting to look it up again")
+                    if not await self._wait_reconnect(api, 120):
+                        return self.halt(f"Contract {cid} outcome unknown, no reconnect within "
+                                         "120s: check the Deriv statement", "unknown")
+                    self.log("CONN", f"reconnected: looking up contract {cid}")
+                    deadline = time.monotonic() + 30
+                    continue
                 if c.get("is_sold"):
                     profit = float(c["profit"])
                     exit_e, exit_q, src = self.exit_tick(symbol, c, start_t)
@@ -616,8 +668,6 @@ class Engine:
                     self.settle(symbol, rule, ctype, barrier, cid, stake, profit, latency,
                                 late, recovering, entry_e, entry_q, exit_e, exit_q)
                     break
-            else:
-                return self.halt(f"Contract {cid} unsettled after 30s: check Deriv", "unknown")
             if not self.halted:
                 if self.n_trades >= self.cfg["max_trades"]:
                     self.halt("Max trades per session reached")
@@ -639,6 +689,15 @@ class Engine:
                 self._apply(pend)
             self.push_state()
             self.emit({"type": "stats", "stats": self.stats()})
+
+    async def _wait_reconnect(self, old_api, timeout):
+        """True once a NEW connection is up and ready (startup finished), False on timeout."""
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            if self.connected and self.api is not old_api:
+                return True
+            await asyncio.sleep(0.5)
+        return False
 
     def exit_tick(self, symbol, c, start_t):
         """The tick the contract settled on. Deriv's poc often omits exit_tick for a sold
@@ -770,7 +829,10 @@ class SimApi:
 
     def __init__(self, eng):
         self.e = eng
-        self.props, self.contracts, self.cid = {}, {}, 8800
+        if not hasattr(eng, "_sim_store"):      # survives reconnects, like contracts on a real account
+            eng._sim_store = {"props": {}, "contracts": {}, "cid": 8800}
+        self.store = eng._sim_store
+        self.props, self.contracts = self.store["props"], self.store["contracts"]
         self.tasks = []
         self.price = {s: random.uniform(900, 1100) for s in SYMBOLS}
         self.pending_sub = []
@@ -780,6 +842,8 @@ class SimApi:
         t0 = time.monotonic()
         await asyncio.sleep(random.uniform(0.08, 0.25) / max(e.sim_speed, 0.2))
         e.rtt_ms = round((time.monotonic() - t0) * 1000 * max(e.sim_speed, 0.2))
+        if "ping" in p:
+            return {"ping": "pong"}
         if "balance" in p:
             return {"balance": {"balance": round(10000 + e.pnl, 2), "currency": "USD"}}
         if "proposal" in p:
@@ -789,10 +853,11 @@ class SimApi:
             self.props[pid] = p
             return {"proposal": {"id": pid, "ask_price": p["amount"]}}
         if "buy" in p:
-            self.cid += 1
+            self.store["cid"] += 1
+            cid = self.store["cid"]
             pr = self.props[p["buy"]]
-            self.contracts[self.cid] = (pr, e.seq[pr["underlying_symbol"]])
-            return {"buy": {"contract_id": self.cid}}
+            self.contracts[cid] = (pr, e.seq[pr["underlying_symbol"]])
+            return {"buy": {"contract_id": cid}}
         if "proposal_open_contract" in p:
             pr, seq0 = self.contracts[p["contract_id"]]
             s = pr["underlying_symbol"]
@@ -800,6 +865,8 @@ class SimApi:
                 return {"proposal_open_contract": {"is_sold": 0}}
             # settle on the first tick AFTER the buy, like a real 1-tick contract
             k = min(e.seq[s] - seq0, len(e.digits[s]))
+            if k <= 0:
+                return {"proposal_open_contract": {"is_sold": 0}}
             d = e.digits[s][-k]
             b = pr["barrier"]
             ct = pr["contract_type"]
