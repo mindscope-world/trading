@@ -5,9 +5,9 @@ Local web server for the digit bot UI.
     python server.py --sim        # offline simulator, no account needed
     python server.py --port 8000
 
-Binds to 127.0.0.1 only. The browser sends commands; it never sees the token and
-never talks to Deriv. Every page and the websocket need a login (email + code, or Google):
-see auth.py. Only emails in ALLOWED_EMAILS (.env) can sign up.
+Binds to 127.0.0.1 by default (--host 0.0.0.0 inside a container). The browser sends commands;
+it never sees a Deriv token and never talks to Deriv. Every page and the websocket need a login
+(email + code, or Google): see auth.py. Each user gets their own Engine and Deriv account.
 """
 import argparse
 import asyncio

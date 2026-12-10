@@ -6,10 +6,9 @@ It owns the Deriv connection and every order. The UI never sees the token.
 Run it through server.py:   python server.py          (demo account)
                             python server.py --sim    (built-in simulator, no account)
 
-.env: DERIV_APP_ID, DERIV_PAT, and DERIV_ACCOUNT_ID_DEMO / DERIV_ACCOUNT_ID_REAL
-      (DERIV_ACCOUNT_ID is used for either mode if the specific one is absent;
-       the websocket URL path is still checked, so a demo account can never run
-       in real mode or the reverse).
+Credentials are passed in per user (creds={"app_id","pat","account_demo","account_real"}); the engine
+reads nothing from the environment. The websocket URL path is checked, so a demo account can never
+run in real mode or the reverse.
 """
 import asyncio
 import csv
