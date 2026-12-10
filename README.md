@@ -20,6 +20,7 @@ A multi-user web platform that runs an automated digit-trading strategy on Deriv
 - [Project layout](#project-layout)
 - [Troubleshooting](#troubleshooting)
 - [Known limitations](#known-limitations)
+- [Licence](#licence)
 
 ## Features
 
@@ -194,4 +195,7 @@ DEPLOY-RENDER.md  Render deployment guide
 - There is no automated test suite; changes have been verified with scripted end-to-end checks against a simulator and stand-ins for Deriv, Google and Brevo.
 - A single server process; there is no horizontal scaling.
 - No password-reset or email-change flow for users (an admin can reset a password).
-- No licence has been specified for this repository.
+
+## Licence
+
+Copyright (c) 2026 Paul. All rights reserved. This is proprietary software: no permission is granted to use, copy, modify, host or distribute it without the copyright holder's written consent. See [LICENSE](LICENSE).
