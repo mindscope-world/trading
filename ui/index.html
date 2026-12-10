@@ -330,6 +330,7 @@ footer:hover .trk{animation-play-state:paused}
       <button id="pill">↓ new lines</button>
       <div class="cmd"><span>&gt;</span><input type="text" id="cmd" placeholder="help · start · stop · kill · status · set stake 0.35 · mute 1HZ10V · export" autocomplete="off" autocapitalize="off" spellcheck="false"></div>
       <div class="row">
+        <button class="btn sm" id="bTicks" title="Fetch the last 2000 ticks of the selected market and save them as a CSV">💾 SAVE 2000 TICKS</button>
         <a class="btn sm" href="/api/export/log" download>⬇ LOG</a>
         <a class="btn sm" href="/api/export/trades" download>⬇ TRADES CSV</a>
       </div>
@@ -400,6 +401,7 @@ function handle(m){
       $("log").innerHTML="";m.log.forEach(l=>addLog(l,true));scrollLog(true);
       if(S.st.mode==="real")showBanner("real","REAL MONEY ACCOUNT CONNECTED");
       break}
+    case "ticks_saved": {const a=document.createElement("a");a.href="/api/ticks/"+m.file;a.download=m.file;a.click();break}
     case "state": S.st=m;renderHeader();renderPos();renderStats();renderLeftState();break;
     case "stats": S.st.stats=m.stats;renderStats();break;
     case "config": S.cfg=m.config;S.dirty=false;syncLeft(true);break;
@@ -477,8 +479,8 @@ function buildLeft(){
   syncLeft(true);renderMarkets();
 }
 $("bApply").onclick=()=>{
-  const patch={};document.querySelectorAll("[data-p]").forEach(el=>patch[el.dataset.p]=el.value);
-  send({type:"config",patch});document.querySelectorAll("[data-p]").forEach(el=>el.classList.remove("pend"));S.dirty=false};
+  const patch={};document.querySelectorAll("#params [data-p]").forEach(el=>patch[el.dataset.p]=el.value);
+  send({type:"config",patch});document.querySelectorAll("#params [data-p]").forEach(el=>el.classList.remove("pend"));S.dirty=false};
 $("bRevert").onclick=()=>{S.dirty=false;syncLeft(true)};
 function syncLeft(force){
   if(!S.cfg)return;
@@ -488,7 +490,7 @@ function syncLeft(force){
     cb.checked=S.cfg.rules[k].on;
     if(document.activeElement!==n)n.value=S.cfg.rules[k].n;
   });
-  document.querySelectorAll("[data-p]").forEach(el=>{
+  document.querySelectorAll("#params [data-p]").forEach(el=>{
     if(force||(!S.dirty&&document.activeElement!==el)){el.value=S.cfg[el.dataset.p];el.classList.remove("pend")}});
   renderMarkets();renderLeftState();
 }
@@ -702,6 +704,7 @@ function addLog(l,bulk){
   if(bulk)return;
   if(S.stick)scrollLog();else if(visible(d)){S.unseen++;$("pill").style.display="block";$("pill").textContent=`↓ ${S.unseen} new`}
 }
+$("bTicks").onclick=()=>send({type:"save_ticks",symbol:S.sel});
 function scrollLog(){const b=$("log");b.scrollTop=b.scrollHeight;S.unseen=0;$("pill").style.display="none"}
 $("log").addEventListener("scroll",()=>{const b=$("log");S.stick=b.scrollTop+b.clientHeight>=b.scrollHeight-8;if(S.stick){S.unseen=0;$("pill").style.display="none"}});
 $("pill").onclick=()=>{S.stick=true;scrollLog()};

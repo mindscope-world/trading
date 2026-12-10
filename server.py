@@ -142,6 +142,16 @@ def create_app(sim, speed):
         return PlainTextResponse("\n".join(lines) + "\n", headers={
             "Content-Disposition": 'attachment; filename="digitbot_log.txt"'})
 
+    @app.get("/api/ticks/{name}")
+    async def get_ticks(name: str):
+        import re
+        if not re.fullmatch(r"ticks_[A-Za-z0-9_]+_\d{8}_\d{6}\.csv", name):
+            return PlainTextResponse("not found", status_code=404)
+        f = os.path.join(HERE, name)
+        if not os.path.exists(f):
+            return PlainTextResponse("not found", status_code=404)
+        return FileResponse(f, media_type="text/csv", filename=name)
+
     @app.get("/api/export/trades")
     async def export_trades():
         f = os.path.join(HERE, engine.log_file())
@@ -174,10 +184,13 @@ def create_app(sim, speed):
                 engine.log("ERROR", f"unknown market {sym}")
             else:
                 engine.set_config({"markets": {sym: cmd == "unmute"}})
+        elif cmd == "save" and args[:1] == ["ticks"]:
+            sym = (args[1] if len(args) > 1 else "").upper()
+            asyncio.create_task(engine.save_ticks(sym))
         elif cmd == "help":
             engine.log("INFO", "commands: start, stop, kill, status, set <stake|cooldown|loss_pause|"
                                "max_trades|loss_limit|rec_mult|rec_rounds> <value>, mute <SYMBOL>, "
-                               "unmute <SYMBOL>, export")
+                               "unmute <SYMBOL>, save ticks <SYMBOL>, export")
         else:
             engine.log("ERROR", f"unknown command: {text.strip()} (try help)")
 
@@ -211,6 +224,8 @@ def create_app(sim, speed):
                     engine.set_config(msg.get("patch") or {})
                 elif t == "mode":
                     engine.set_mode(msg.get("mode"), msg.get("confirm", ""))
+                elif t == "save_ticks":
+                    asyncio.create_task(engine.save_ticks(str(msg.get("symbol", ""))))
                 elif t == "cmd":
                     run_text_command(str(msg.get("text", ""))[:200])
         except (WebSocketDisconnect, RuntimeError):

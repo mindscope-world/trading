@@ -27,6 +27,8 @@ from dotenv import load_dotenv
 API_BASE = "https://api.derivws.com"
 CONFIRM_PHRASE = "TRADE REAL"
 DURATION_TICKS = 1
+SAVE_TICKS = 2000
+RECONNECT_WAIT = 15      # seconds between automatic reconnect attempts
 
 MARKETS = [  # (symbol, label, group, tick interval seconds)
     ("1HZ100V", "Volatility 100 (1s)", "1s", 1), ("1HZ90V", "Volatility 90 (1s)", "1s", 1),
@@ -165,6 +167,8 @@ class Engine:
         self._wake = asyncio.Event()
         self._shutdown = False
         self.position = None
+        self._conn_at = self._last_msg = time.time()
+        self._max_lag = 0.0
         self.reset_session(quiet=True)
         self.running = False
         self.halted = ""            # reason, empty when not halted
@@ -250,6 +254,38 @@ class Engine:
                 "trades": list(self.trades),
                 "log": list(self.logbuf)[-600:]}
 
+    # ----------------------------------------------------------- tick export
+    async def save_ticks(self, symbol, count=SAVE_TICKS):
+        """On request only: fetch the last `count` ticks of one market (one ticks_history
+        call) and write them to ticks_<symbol>_<time>.csv. Does not touch trading state."""
+        if symbol not in SYMBOLS:
+            return self.log("ERROR", f"save ticks: unknown market {symbol}")
+        if not self.connected or self.api is None:
+            return self.log("ERROR", "save ticks: not connected")
+        if getattr(self, "_saving", False):
+            return self.log("INFO", "save ticks: already in progress")
+        self._saving = True
+        try:
+            self.log("INFO", f"save ticks: requesting last {count} ticks of {symbol}")
+            h = await self.api.history(symbol, count)
+            pip, rows = h["pip"], list(zip(h["times"], h["prices"]))
+            if not rows:
+                return self.log("ERROR", "save ticks: Deriv returned no ticks")
+            name = f"ticks_{symbol}_{time.strftime('%Y%m%d_%H%M%S')}.csv"
+            path = os.path.join(os.path.dirname(os.path.abspath(__file__)), name)
+            with open(path, "w", newline="") as fh:
+                w = csv.writer(fh)
+                w.writerow(["epoch", "time", "quote", "digit"])
+                for ep, q in rows:
+                    qs = f"{float(q):.{pip}f}"
+                    w.writerow([ep, time.strftime("%F %T", time.localtime(ep)), qs, qs[-1]])
+            self.log("INFO", f"save ticks: {len(rows)} ticks of {symbol} saved to {name}")
+            self.emit({"type": "ticks_saved", "file": name, "count": len(rows), "symbol": symbol})
+        except Exception as e:
+            self.log("ERROR", f"save ticks failed: {e}")
+        finally:
+            self._saving = False
+
     # ----------------------------------------------------------- commands
     def alert(self, level, text):
         self.emit({"type": "alert", "level": level, "text": text})
@@ -275,7 +311,9 @@ class Engine:
             self.reset_session()
             self.log("INFO", "NEW SESSION: counters reset after the previous halt")
         self.running = True
-        self.log("INFO", f"START ({self.mode.upper()}) stake {self.cfg['stake']:.2f}")
+        self.log("INFO", f"START ({self.mode.upper()}) config "
+                         + json.dumps({k: v for k, v in self.cfg.items() if k != "markets"},
+                                      separators=(",", ":")))
         self.push_state()
         self.emit({"type": "stats", "stats": self.stats()})
 
@@ -328,7 +366,7 @@ class Engine:
             else:
                 self.cfg[k] = v
         self.emit({"type": "config", "config": self.cfg})
-        self.log("INFO", "config updated: " + ", ".join(clean.keys()))
+        self.log("INFO", "config updated: " + json.dumps(clean, separators=(",", ":")))
         self.push_state()
 
     def set_mode(self, mode, confirm=""):
@@ -379,7 +417,12 @@ class Engine:
             except asyncio.CancelledError:
                 raise
             except Exception as e:
-                self.log("ERROR", f"connection problem: {e}")
+                now = time.time()
+                self.log("ERROR", f"connection problem: {type(e).__name__}: {e}")
+                self.log("ERROR", "  diag: connected for "
+                         f"{now - self._conn_at:.0f}s, last message {now - self._last_msg:.1f}s ago, "
+                         f"worst event-loop lag {self._max_lag:.2f}s, "
+                         f"close frame received={getattr(e, 'rcvd', None)} sent={getattr(e, 'sent', None)}")
             was = self.connected
             self.connected = False
             if self.running and self.busy:
@@ -391,13 +434,20 @@ class Engine:
                 self.alert("conn", "Connection to Deriv lost, retrying")
             self.push_state()
             try:
-                await asyncio.wait_for(self._wake.wait(), timeout=5)
+                # >=15 s before an automatic reconnect re-sends the 39 startup quotes, so two
+                # reconnects never stack in one rate-limit window. A mode switch wakes it at once.
+                await asyncio.wait_for(self._wake.wait(), timeout=RECONNECT_WAIT)
             except asyncio.TimeoutError:
                 pass
 
     async def heartbeat(self):
         while True:
+            t0 = time.monotonic()
             await asyncio.sleep(2)
+            lag = time.monotonic() - t0 - 2          # how late the loop woke us: >1s = loop blocked
+            self._max_lag = max(self._max_lag, lag)
+            if lag > 1:
+                self.log("INFO", f"event loop was blocked for {lag:.1f}s")
             self.push_state()
 
     async def session(self):
@@ -406,6 +456,8 @@ class Engine:
         else:
             url = await asyncio.to_thread(get_ws_url, self.mode)
             ws = await websockets.connect(url)
+            self._conn_at = self._last_msg = time.time()
+            self._max_lag = 0.0
             self.api = RealApi(self, ws)
         api = self.api
         reader = asyncio.create_task(api.reader())
@@ -425,6 +477,13 @@ class Engine:
                 t.cancel()
             await api.close()
 
+    async def _refresh_quietly(self):
+        try:
+            await self.refresh_balance()
+            self.push_state()
+        except Exception:
+            pass
+
     async def refresh_balance(self):
         b = (await self.api.send({"balance": 1}))["balance"]
         if isinstance(b, dict):
@@ -436,10 +495,16 @@ class Engine:
 
     async def startup(self, api):
         await self.refresh_balance()
+        for s_ in SYMBOLS:       # a reconnect leaves a gap: never join old digits to new ones
+            self.digits[s_].clear()
+            self.hist[s_].clear()
         self.market_status = {s: "pending" for s in SYMBOLS}
         self.emit(self.markets_event())
 
+        gate = asyncio.Semaphore(3)      # 13 x 3 quotes at once can hit Deriv's rate limit
+
         async def check(symbol):     # proposals are quotes only, nothing is bought
+          async with gate:
             try:
                 for ctype, barrier in (("DIGITOVER", "2"), ("DIGITUNDER", "7"), ("DIGITDIFF", "0")):
                     await api.send({"proposal": 1, "amount": self.cfg["stake"], "basis": "stake",
@@ -553,10 +618,6 @@ class Engine:
                     break
             else:
                 return self.halt(f"Contract {cid} unsettled after 30s: check Deriv", "unknown")
-            try:
-                await self.refresh_balance()
-            except Exception:
-                pass
             if not self.halted:
                 if self.n_trades >= self.cfg["max_trades"]:
                     self.halt("Max trades per session reached")
@@ -571,6 +632,7 @@ class Engine:
                 self.log("ERROR", f"proposal failed: {e}")
         finally:
             self.busy = False
+            asyncio.create_task(self._refresh_quietly())   # after busy clears: never blocks a signal
             self.position = None
             if self.cfg_pending:
                 pend, self.cfg_pending = self.cfg_pending, {}
@@ -666,6 +728,18 @@ class RealApi:
             raise RuntimeError(err.get("message", err) if isinstance(err, dict) else err)
         return resp
 
+    async def history(self, symbol, count):
+        base = {"end": "latest", "count": count, "style": "ticks"}
+        try:
+            r = await self.send({"ticks_history": symbol, **base})
+        except RuntimeError:       # the newer API may name the field differently (see backtest.py)
+            r = await self.send({"ticks_history": 1, "underlying_symbol": symbol, **base})
+        h = r["history"]
+        pip = r.get("pip_size")
+        if pip is None:
+            pip = max((len(str(x).split(".")[1]) if "." in str(x) else 0) for x in h["prices"])
+        return {"times": h["times"], "prices": h["prices"], "pip": int(pip)}
+
     async def subscribe(self, symbol):
         self.e.req_id += 1
         await self.ws.send(json.dumps({"ticks": symbol, "subscribe": 1, "req_id": self.e.req_id}))
@@ -673,6 +747,7 @@ class RealApi:
     async def reader(self):
         e = self.e
         async for raw in self.ws:
+            e._last_msg = time.time()
             msg = json.loads(raw)
             if msg.get("msg_type") == "tick":
                 if "error" in msg:
@@ -689,8 +764,9 @@ class RealApi:
 
 
 class SimApi:
-    """Offline stand-in for Deriv: random digits with some streaks, fake quotes.
-    Lets you try the UI without an account. Never touches the network."""
+    """Offline stand-in for Deriv: independent uniform digits, fake quotes, fair-odds payouts
+    less 5%. Lets you try the UI without an account. Never touches the network. Its P/L says
+    nothing about the strategy: it only exercises the UI and the order flow."""
 
     def __init__(self, eng):
         self.e = eng
@@ -722,38 +798,36 @@ class SimApi:
             s = pr["underlying_symbol"]
             if e.seq[s] <= seq0:
                 return {"proposal_open_contract": {"is_sold": 0}}
-            d = e.digits[s][-1]
+            # settle on the first tick AFTER the buy, like a real 1-tick contract
+            k = min(e.seq[s] - seq0, len(e.digits[s]))
+            d = e.digits[s][-k]
             b = pr["barrier"]
             ct = pr["contract_type"]
             win = ((ct == "DIGITOVER" and d > int(b)) or (ct == "DIGITUNDER" and d < int(b))
                    or (ct == "DIGITDIFF" and d != int(b)))
             prob = 0.9 if ct == "DIGITDIFF" else 0.7
             profit = round(pr["amount"] * (0.95 / prob - 1), 2) if win else -pr["amount"]
-            ep, q = e.hist[s][-1]
+            ep, q = e.hist[s][-min(k, len(e.hist[s]))]
             return {"proposal_open_contract": {"is_sold": 1, "profit": profit,
                                                "exit_tick": q, "exit_tick_time": ep}}
         raise RuntimeError("unsupported simulated request")
+
+    async def history(self, symbol, count):
+        step, now = TICK_INTERVAL[symbol], int(time.time())
+        return {"times": [now - (count - i) * step for i in range(count)],
+                "prices": [round(1000 + random.gauss(0, 3), 2) for _ in range(count)], "pip": 2}
 
     async def subscribe(self, symbol):
         self.tasks.append(asyncio.create_task(self.feed(symbol)))
 
     async def feed(self, s):
-        e, prev = self.e, 5
+        e = self.e
         scale = 0.02
         await asyncio.sleep(random.random())
         while True:
             await asyncio.sleep(TICK_INTERVAL[s] / e.sim_speed)
             self.price[s] += random.gauss(0, scale * self.price[s] / 10)
-            u = random.random()
-            if u < 0.15 and prev <= 2:
-                d = random.randint(0, 2)
-            elif u < 0.30 and prev >= 7:
-                d = random.randint(7, 9)
-            elif u < 0.38:
-                d = prev
-            else:
-                d = random.randint(0, 9)
-            prev = d
+            d = random.randint(0, 9)      # independent, uniform digits (like the real indices)
             q = int(self.price[s] * 10) / 10 + d / 100
             e.on_tick({"symbol": s, "quote": q, "pip_size": 2, "epoch": int(time.time())})
 
