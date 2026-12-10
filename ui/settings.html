@@ -75,7 +75,8 @@ $("f").onsubmit=async e=>{
   const r=await post("/api/settings",{app_id:$("app").value,pat:$("pat").value,account_demo:$("demo").value,account_real:$("real").value});
   $("save").disabled=false;
   if(!r.ok)return say(r.d.error||"Could not save.");
-  say("Saved. Details checked with Deriv.",true);load();
+  say("Saved. Details checked with Deriv. Taking you to the bot…",true);
+  setTimeout(()=>{location.href="/"},900);
 };
 $("clear").onclick=async()=>{
   if(!confirm("Remove your saved Deriv details? The bot will stop being able to trade."))return;

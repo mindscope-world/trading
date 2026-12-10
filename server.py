@@ -175,6 +175,8 @@ def create_app(sim, speed):
         p = request.url.path
         if p == "/login" or p.startswith("/api/auth/") or p.startswith("/auth/google"):
             return await call_next(request)
+        if p == "/admin" or p.startswith("/api/admin/"):      # admin has its own login (see below)
+            return await call_next(request)
         user = auth.user_from_cookies(request.cookies)
         if user:
             request.state.user = user
@@ -187,6 +189,78 @@ def create_app(sim, speed):
     async def index():
         return FileResponse(os.path.join(HERE, "ui", "index.html"),
                             headers={"Cache-Control": "no-store"})
+
+    # ---------------------------------------------------------------- admin
+    def admin_only(request):
+        return auth.is_admin(request.cookies)
+
+    @app.get("/admin")
+    async def admin_page():
+        return FileResponse(os.path.join(HERE, "ui", "admin.html"), headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/admin/login")
+    async def admin_login(request: Request):
+        if "application/json" not in request.headers.get("content-type", "") or not same_origin(request):
+            return JSONResponse({"ok": False, "error": "bad request"}, status_code=400)
+        ip = request.client.host if request.client else "?"
+        if auth.limited(f"admin:{ip}", 8, 600):
+            return JSONResponse({"ok": False, "error": "Too many attempts. Try again later."}, status_code=429)
+        if not auth.admin_configured():
+            return JSONResponse({"ok": False, "error": "Admin is not configured. Set ADMIN_USER and ADMIN_PASSWORD in .env."}, status_code=403)
+        try:
+            d = await request.json()
+            ok = auth.check_admin(str(d.get("username", "")), str(d.get("password", "")))
+        except Exception:
+            ok = False
+        if not ok:
+            return JSONResponse({"ok": False, "error": "Wrong admin username or password."}, status_code=401)
+        resp = JSONResponse({"ok": True})
+        resp.set_cookie("admin_session", auth.make_admin_session(), max_age=8 * 3600, httponly=True,
+                        samesite="strict", secure=request.url.scheme == "https", path="/")
+        return resp
+
+    @app.post("/api/admin/logout")
+    async def admin_logout():
+        resp = JSONResponse({"ok": True})
+        resp.delete_cookie("admin_session", path="/")
+        return resp
+
+    @app.get("/api/admin/users")
+    async def admin_users(request: Request):
+        if not admin_only(request):
+            return JSONResponse({"error": "admin login required"}, status_code=401)
+        out = []
+        for u in auth.list_users():
+            hub = hubs.get(u["id"])
+            e = hub.engine if hub else None
+            out.append({**u, "owner": auth.is_owner(u["email"]), "bot": (e.status() if e else "off"),
+                        "mode": (e.mode if e else ""), "viewers": (len(hub.clients) if hub else 0),
+                        "created": time.strftime("%Y-%m-%d %H:%M", time.localtime(u["created"]))})
+        return {"ok": True, "users": out, "engines": len(hubs), "max_engines": MAX_ENGINES}
+
+    @app.post("/api/admin/user/{uid}/{action}")
+    async def admin_action(uid: int, action: str, request: Request):
+        if not admin_only(request):
+            return JSONResponse({"error": "admin login required"}, status_code=401)
+        if not same_origin(request):
+            return JSONResponse({"ok": False, "error": "bad request"}, status_code=400)
+        hub = hubs.get(uid)
+        if action == "stop-bot":
+            if hub:
+                hub.engine.cmd_stop()
+            return {"ok": True}
+        if action == "clear-details":
+            if hub and hub.engine.busy:
+                return JSONResponse({"ok": False, "error": "A trade is open for this user. Stop the bot first."}, status_code=409)
+            auth.clear_creds(uid)
+            await drop_hub(uid)
+            return {"ok": True}
+        if action == "delete":
+            if hub and hub.engine.busy:
+                return JSONResponse({"ok": False, "error": "A trade is open for this user. Stop the bot first."}, status_code=409)
+            await drop_hub(uid)
+            return {"ok": auth.delete_user(uid)}
+        return JSONResponse({"ok": False, "error": "unknown action"}, status_code=404)
 
     @app.get("/settings")
     async def settings_page():

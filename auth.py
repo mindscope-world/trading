@@ -188,6 +188,53 @@ class Auth:
             return None
         return row
 
+    # ------------------------------------------------------------ admin
+    @staticmethod
+    def admin_configured():
+        return bool(os.environ.get("ADMIN_USER") and os.environ.get("ADMIN_PASSWORD"))
+
+    @staticmethod
+    def check_admin(user, password):
+        u, p = os.environ.get("ADMIN_USER", ""), os.environ.get("ADMIN_PASSWORD", "")
+        if not (u and p):
+            return False                                   # not configured: nobody is admin
+        ok_u = hmac.compare_digest(user.encode(), u.encode())
+        ok_p = hmac.compare_digest(password.encode(), p.encode())
+        return ok_u and ok_p
+
+    def make_admin_session(self):
+        body = base64.urlsafe_b64encode(json.dumps({"admin": 1, "e": int(time.time()) + 8 * 3600}).encode())
+        return f"{body.decode()}.{hmac.new(self.secret, b'admin:' + body, hashlib.sha256).hexdigest()}"
+
+    def is_admin(self, cookies):
+        if not self.admin_configured():
+            return False
+        try:
+            body, sig = cookies.get("admin_session", "").rsplit(".", 1)
+            good = hmac.new(self.secret, b"admin:" + body.encode(), hashlib.sha256).hexdigest()
+            data = json.loads(base64.urlsafe_b64decode(body.encode()))
+            return hmac.compare_digest(sig, good) and data.get("admin") == 1 and data["e"] > time.time()
+        except Exception:
+            return False
+
+    def list_users(self):
+        with self._db() as db:
+            rows = db.execute("""SELECT u.id,u.email,u.verified,u.created,
+                (u.google_sub IS NOT NULL) AS google, (u.pw_hash IS NOT NULL) AS password,
+                (c.user_id IS NOT NULL) AS has_creds
+                FROM users u LEFT JOIN deriv_creds c ON c.user_id=u.id ORDER BY u.created DESC""").fetchall()
+        return [dict(r) for r in rows]
+
+    def delete_user(self, uid):
+        with self._db() as db:
+            row = db.execute("SELECT email FROM users WHERE id=?", (uid,)).fetchone()
+            if not row:
+                return False
+            db.execute("DELETE FROM deriv_creds WHERE user_id=?", (uid,))
+            db.execute("DELETE FROM otps WHERE email=?", (row["email"],))
+            db.execute("DELETE FROM users WHERE id=?", (uid,))
+        return True
+
     # ------------------------------------------------------------ email
     @staticmethod
     def send_code(to, code):
