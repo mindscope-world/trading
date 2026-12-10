@@ -32,6 +32,12 @@ services:
         sync: false
       - key: GOOGLE_REDIRECT_URI
         sync: false
+      - key: DERIV_OAUTH_CLIENT_ID
+        sync: false
+      - key: DERIV_OAUTH_CLIENT_SECRET
+        sync: false
+      - key: DERIV_OAUTH_REDIRECT_URI
+        sync: false
     # Paid plans only: keeps users.db and trade history across restarts. Uncomment and set plan: starter.
     # disk:
     #   name: botdata

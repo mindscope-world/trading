@@ -60,6 +60,12 @@ CONTRACTS = {"over2": ("DIGITOVER", "2"), "under7": ("DIGITUNDER", "7"),
 SIM_UNAVAILABLE = {"1HZ15V", "1HZ30V", "1HZ90V"}
 
 
+def creds_expired(creds: dict) -> bool:
+    """OAuth tokens expire and Deriv gives no refresh token: the user has to log in again."""
+    exp = creds.get("expires_at")
+    return bool(exp) and time.time() >= exp
+
+
 def get_ws_url(mode: str, creds: dict) -> str:
     """One-time websocket URL for this user's own Deriv account.
     creds = {"app_id", "pat", "account_demo", "account_real"}; nothing is read from the
@@ -67,11 +73,19 @@ def get_ws_url(mode: str, creds: dict) -> str:
     account = creds.get("account_demo") if mode == "demo" else creds.get("account_real")
     if not account:
         raise RuntimeError(f"No {mode.upper()} account ID saved. Add it in Settings.")
-    r = requests.post(
-        f"{API_BASE}/trading/v1/options/accounts/{account}/otp",
-        headers={"Authorization": f"Bearer {creds['pat']}",
-                 "Deriv-App-ID": creds["app_id"]},
-        timeout=15)
+    if creds_expired(creds):
+        raise RuntimeError("Your Deriv login has expired. Reconnect Deriv in Settings.")
+    url_ = f"{API_BASE}/trading/v1/options/accounts/{account}/otp"
+    headers = {"Authorization": f"Bearer {creds['pat']}"}
+    oauth = creds.get("auth") == "oauth"
+    if not oauth:
+        headers["Deriv-App-ID"] = creds["app_id"]      # personal tokens need it; OAuth tokens identify the app
+    r = requests.post(url_, headers=headers, timeout=15)
+    if oauth and r.status_code in (400, 403) and creds.get("app_id"):
+        # Deriv's docs disagree on whether OAuth calls also want the header: retry once with it.
+        r = requests.post(url_, headers={**headers, "Deriv-App-ID": creds["app_id"]}, timeout=15)
+    if oauth and r.status_code == 401:
+        raise RuntimeError("Deriv rejected your login token. Reconnect Deriv in Settings.")
     r.raise_for_status()
     body = r.json()
     url = body.get("url") or body.get("data", {}).get("url")
@@ -247,7 +261,8 @@ class Engine:
                 "rec_rounds": self.cfg["rec_rounds"], "busy": self.busy,
                 "position": self.position, "rtt_ms": self.rtt_ms,
                 "stats": self.stats(), "cfg_pending": bool(self.cfg_pending),
-                "needs_setup": self.needs_setup()}
+                "needs_setup": self.needs_setup(),
+                "deriv_expiry": self.creds.get("expires_at") if self.creds.get("auth") == "oauth" else None}
 
     def push_state(self):
         self.emit(self.state())
@@ -313,6 +328,8 @@ class Engine:
 
     def cmd_start(self):
         if not self.connected:
+            if self.login_expired():
+                return self.log("ERROR", "cannot start: your Deriv login expired. Reconnect Deriv in Settings")
             if self.needs_setup():
                 return self.log("ERROR", f"cannot start: add your {self.mode.upper()} Deriv details in Settings first")
             return self.log("ERROR", "cannot start: not connected to Deriv")
@@ -445,11 +462,17 @@ class Engine:
         acct = self.creds.get("account_demo") if self.mode == "demo" else self.creds.get("account_real")
         return (not self.sim) and not (self.creds.get("pat") and self.creds.get("app_id") and acct)
 
+    def login_expired(self):
+        return (not self.sim) and creds_expired(self.creds)
+
     async def _supervise(self):
         while not self._shutdown:
             self._wake.clear()
-            if self.needs_setup():
-                # No Deriv details saved for this mode: the dashboard still works, nothing connects.
+            if self.needs_setup() or self.login_expired():
+                # No (or expired) Deriv details: the dashboard still works, nothing connects.
+                if self.login_expired() and self.running:
+                    self.running = False
+                    self.log("ERROR", "Deriv login expired: trading stopped. Reconnect Deriv in Settings.")
                 self.connected = False
                 self.push_state()
                 try:

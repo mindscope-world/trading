@@ -11,12 +11,15 @@ see auth.py. Only emails in ALLOWED_EMAILS (.env) can sign up.
 """
 import argparse
 import asyncio
+import base64
 import datetime as dt
+import hashlib
+import secrets
 import json
 import os
 import time
 from contextlib import asynccontextmanager
-from urllib.parse import urlparse
+from urllib.parse import urlencode, urlparse
 
 import requests
 import uvicorn
@@ -316,7 +319,7 @@ def create_app(sim, speed):
                 "last_login": fmt_ts(u["last_login"]), "owner": auth.is_owner(u["email"]),
                 "login": {"password": bool(u["pw_hash"]), "google": bool(u["google_sub"])},
                 "deriv": {"saved": bool(creds), "app_id": creds.get("app_id", ""),
-                          "token": "saved (hidden)" if creds.get("pat") else "",
+                          "token": ("OAuth login" if creds.get("auth") == "oauth" else "saved (hidden)") if creds.get("pat") else "",
                           "account_demo": mask(creds.get("account_demo", "")),
                           "account_real": mask(creds.get("account_real", "")),
                           "uses_server_env": (not creds) and auth.is_owner(u["email"])},
@@ -471,10 +474,89 @@ def create_app(sim, speed):
         mine = auth.load_creds(user["id"])
         creds, src = creds_for(user)
         shown = mine or {}
-        return {"ok": True, "source": src, "pat_set": bool(mine and mine.get("pat")),
-                "app_id": shown.get("app_id", ""), "account_demo": shown.get("account_demo", ""),
+        oauth = bool(mine and mine.get("auth") == "oauth")
+        return {"ok": True, "source": src, "pat_set": bool(mine and mine.get("pat") and not oauth),
+                "auth": "oauth" if oauth else ("token" if mine else ""),
+                "expires_at": shown.get("expires_at") if oauth else None,
+                "deriv_oauth": bool(os.environ.get("DERIV_OAUTH_CLIENT_ID")),
+                "app_id": "" if oauth else shown.get("app_id", ""), "account_demo": shown.get("account_demo", ""),
                 "account_real": shown.get("account_real", ""), "owner": auth.is_owner(user["email"]),
                 "email": user["email"]}
+
+    # ---------------------------------------------------------------- Login with Deriv (OAuth 2.0 + PKCE)
+    OAUTH_AUTH = "https://auth.deriv.com/oauth2/auth"
+    OAUTH_TOKEN = "https://auth.deriv.com/oauth2/token"
+    pending = {}          # state -> (user id, code_verifier, expires): one short-lived entry per login attempt
+
+    def oauth_redirect_uri(request):
+        return os.environ.get("DERIV_OAUTH_REDIRECT_URI") or f"{request.url.scheme}://{request.headers.get('host')}/auth/deriv/callback"
+
+    @app.get("/auth/deriv")
+    async def deriv_start(request: Request):
+        cid = os.environ.get("DERIV_OAUTH_CLIENT_ID")
+        if not cid:
+            return RedirectResponse("/settings?deriv=not_configured")
+        now = time.time()
+        for k in [k for k, v in pending.items() if v[2] < now]:
+            pending.pop(k, None)
+        state = secrets.token_urlsafe(24)
+        verifier = secrets.token_urlsafe(64)[:96]                    # 43-128 characters
+        challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+        pending[state] = (request.state.user["id"], verifier, now + 600)
+        return RedirectResponse(OAUTH_AUTH + "?" + urlencode({
+            "response_type": "code", "client_id": cid, "redirect_uri": oauth_redirect_uri(request),
+            "scope": "trade", "state": state, "code_challenge": challenge, "code_challenge_method": "S256"}))
+
+    def deriv_exchange(code, verifier, redirect_uri):
+        """Code -> token -> the user's accounts -> proof that the token can open a websocket."""
+        cid = os.environ["DERIV_OAUTH_CLIENT_ID"]
+        form = {"grant_type": "authorization_code", "client_id": cid, "code": code,
+                "code_verifier": verifier, "redirect_uri": redirect_uri}
+        if os.environ.get("DERIV_OAUTH_CLIENT_SECRET"):
+            form["client_secret"] = os.environ["DERIV_OAUTH_CLIENT_SECRET"]
+        r = requests.post(OAUTH_TOKEN, data=form, timeout=15)
+        r.raise_for_status()
+        tok = r.json()
+        token = tok["access_token"]
+        expires_at = time.time() + int(tok.get("expires_in") or 0) if tok.get("expires_in") else None
+        h = {"Authorization": f"Bearer {token}"}
+        acc = requests.get("https://api.derivws.com/trading/v1/options/accounts", headers=h, timeout=15)
+        if acc.status_code in (400, 403):
+            acc = requests.get("https://api.derivws.com/trading/v1/options/accounts",
+                               headers={**h, "Deriv-App-ID": cid}, timeout=15)
+        acc.raise_for_status()
+        items = acc.json().get("data") or []
+        pick = lambda kind: next((a["account_id"] for a in items
+                                  if a.get("account_type") == kind and a.get("status", "active") == "active"), "")
+        creds = {"auth": "oauth", "app_id": cid, "pat": token, "account_demo": pick("demo"),
+                 "account_real": pick("real"), "expires_at": expires_at}
+        if not (creds["account_demo"] or creds["account_real"]):
+            raise RuntimeError("no trading account found")
+        for mode in ("demo", "real"):
+            if creds["account_" + mode]:
+                get_ws_url(mode, creds)
+        return creds
+
+    @app.get("/auth/deriv/callback")
+    async def deriv_callback(request: Request):
+        q = request.query_params
+        entry = pending.pop(q.get("state", ""), None)
+        user = request.state.user
+        if q.get("error"):
+            return RedirectResponse("/settings?deriv=denied")
+        if not entry or entry[2] < time.time() or entry[0] != user["id"] or not q.get("code"):
+            return RedirectResponse("/settings?deriv=failed")
+        hub = hubs.get(user["id"])
+        if hub and (hub.engine.busy or hub.engine.running):
+            return RedirectResponse("/settings?deriv=busy")
+        try:
+            creds = await asyncio.to_thread(deriv_exchange, q["code"], entry[1], oauth_redirect_uri(request))
+        except Exception as e:
+            print(f"[deriv-oauth] login failed: {type(e).__name__}: {str(e)[:200]}", flush=True)
+            return RedirectResponse("/settings?deriv=failed")
+        auth.save_creds(user["id"], creds)
+        await drop_hub(user["id"])
+        return RedirectResponse("/")
 
     @app.post("/api/settings")
     async def save_settings(request: Request):
@@ -490,7 +572,7 @@ def create_app(sim, speed):
             return JSONResponse({"ok": False, "error": msg}, status_code=code)
         old = auth.load_creds(user["id"]) or {}
         app_id = str(d.get("app_id", "")).strip()
-        pat = str(d.get("pat", "")).strip() or old.get("pat", "")
+        pat = str(d.get("pat", "")).strip() or (old.get("pat", "") if old.get("auth") != "oauth" else "")
         demo = str(d.get("account_demo", "")).strip()
         real = str(d.get("account_real", "")).strip()
         if not ID_RE.match(app_id):

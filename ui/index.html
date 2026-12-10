@@ -406,6 +406,7 @@ function handle(m){
       $("log").innerHTML="";m.log.forEach(l=>addLog(l,true));scrollLog(true);
       if(S.st.mode==="real")showBanner("real","REAL MONEY ACCOUNT CONNECTED");
       else if(S.st.needs_setup)setupReminder();
+      checkDerivLogin();
       break}
     case "ticks_saved": {const a=document.createElement("a");a.href="/api/ticks/"+m.file;a.download=m.file;a.click();break}
     case "state": S.st=m;renderHeader();renderPos();renderStats();renderLeftState();break;
@@ -424,9 +425,15 @@ function handle(m){
 /* ------------------------------------------------------------ banner */
 const banner={kind:""};
 function showBanner(kind,txt){banner.kind=kind;const b=$("banner");b.className="show "+kind;$("bannerTxt").textContent=(kind==="halt"?"HALT: ":kind==="unknown"?"UNKNOWN OUTCOME: ":kind==="conn"?"CONNECTION: ":"")+txt}
-function setupReminder(){
+function setupReminder(msg){
   const b=$("banner");banner.kind="setup";b.className="show conn";
-  $("bannerTxt").innerHTML='Reminder: add your Deriv account details to start trading. <a href="/settings" style="color:inherit;text-decoration:underline">Open Settings</a>';
+  $("bannerTxt").innerHTML=(msg||'Reminder: add your Deriv account details to start trading.')+' <a href="/settings" style="color:inherit;text-decoration:underline">Open Settings</a>';
+}
+function checkDerivLogin(){
+  const e=S.st&&S.st.deriv_expiry;if(!e||banner.kind==="halt"||banner.kind==="real")return;
+  const left=e*1000-Date.now();
+  if(left<=0)setupReminder("Your Deriv login has expired, so the bot cannot trade. Reconnect Deriv.");
+  else if(left<48*3600e3&&banner.kind!=="setup")setupReminder("Your Deriv login expires in under "+Math.max(1,Math.ceil(left/3600e3))+" hours: reconnect it before then so trading is not interrupted.");
 }
 function hideBanner(){banner.kind="";$("banner").className=""}
 $("bannerX").onclick=hideBanner;
