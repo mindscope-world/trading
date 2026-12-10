@@ -320,8 +320,8 @@ class Auth:
         return None
 
 
-def create_routes(app, here):
-    auth = Auth(here)
+def create_routes(app, here, data_dir=None):
+    auth = Auth(data_dir or here)      # users.db and the secret keys live in data_dir (a volume when deployed)
     ui = os.path.join(here, "ui")
 
     def json_err(msg, status=400):

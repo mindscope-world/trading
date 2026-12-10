@@ -1,0 +1,39 @@
+# Render Blueprint. Secrets (sync: false) are entered in the Render dashboard, never committed.
+services:
+  - type: web
+    name: digitbot
+    runtime: docker
+    plan: free            # see the warning in DEPLOY-RENDER.md: free = sleeps + data wiped on restart
+    healthCheckPath: /login
+    envVars:
+      - key: DATA_DIR
+        value: /data
+      - key: MAX_ENGINES
+        value: "10"
+      - key: ADMIN_USER
+        sync: false
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: SESSION_SECRET      # any long random string
+        sync: false
+      - key: DATA_KEY            # generate: python -c "from cryptography.fernet import Fernet;print(Fernet.generate_key().decode())"
+        sync: false
+      - key: SMTP_HOST
+        sync: false
+      - key: SMTP_PORT
+        value: "587"
+      - key: SMTP_USER
+        sync: false
+      - key: SMTP_PASSWORD
+        sync: false
+      - key: GOOGLE_CLIENT_ID
+        sync: false
+      - key: GOOGLE_CLIENT_SECRET
+        sync: false
+      - key: GOOGLE_REDIRECT_URI
+        sync: false
+    # Paid plans only: keeps users.db and trade history across restarts. Uncomment and set plan: starter.
+    # disk:
+    #   name: botdata
+    #   mountPath: /data
+    #   sizeGB: 1

@@ -1,0 +1,14 @@
+.env
+.venv/
+.git/
+__pycache__/
+data/
+users.db
+.session_secret
+.data_key
+trades*.csv
+ticks_*.csv
+strategies/
+*.md
+backtest.py
+deriv_*.py

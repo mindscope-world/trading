@@ -29,6 +29,8 @@ from engine import DEFAULT_CONFIG, Engine, SYMBOLS, get_ws_url
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 load_dotenv(os.path.join(HERE, ".env"))
+DATA_DIR = os.environ.get("DATA_DIR") or HERE     # users.db, keys and per-user data; a mounted volume when deployed
+os.makedirs(DATA_DIR, exist_ok=True)
 
 CRYPTO = [("bitcoin", "BTC/USD"), ("ethereum", "ETH/USD"), ("litecoin", "LTC/USD"),
           ("ripple", "XRP/USD"), ("solana", "SOL/USD"), ("dogecoin", "DOGE/USD")]
@@ -85,7 +87,7 @@ class Hub:
         self.clients = {}                      # websocket -> queue
         self.idle_since = None
         self.engine = Engine(self.broadcast, sim=sim, sim_speed=speed, creds=creds,
-                             data_dir=os.path.join(HERE, "data", str(uid)))
+                             data_dir=os.path.join(DATA_DIR, "data", str(uid)))
         self.task = asyncio.create_task(self.engine.supervisor())
 
     def broadcast(self, ev):
@@ -133,7 +135,7 @@ def create_app(sim, speed):
             await hub.stop()
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
-    auth = create_routes(app, HERE)
+    auth = create_routes(app, HERE, DATA_DIR)
 
     def creds_for(user):
         """(creds, source): the user's own saved details; an owner with none saved falls back to
@@ -252,7 +254,7 @@ def create_app(sim, speed):
     def read_trade_files(uid, limit=200):
         import csv
         rows = []
-        d = os.path.join(HERE, "data", str(uid))
+        d = os.path.join(DATA_DIR, "data", str(uid))
         for mode in ("demo", "real", "sim"):
             f = os.path.join(d, f"trades_{mode}.csv")
             if os.path.exists(f):
@@ -662,6 +664,10 @@ if __name__ == "__main__":
     ap.add_argument("--sim", action="store_true", help="offline simulator, no Deriv account")
     ap.add_argument("--speed", type=float, default=1.0, help="simulator speed multiplier")
     ap.add_argument("--port", type=int, default=8000)
+    ap.add_argument("--host", default="127.0.0.1", help="0.0.0.0 inside a container; keep 127.0.0.1 otherwise")
+    ap.add_argument("--behind-proxy", action="store_true",
+                    help="trust X-Forwarded-* from a reverse proxy (HTTPS terminator) in front of this server")
     a = ap.parse_args()
-    print(f"Digit Bot UI: http://127.0.0.1:{a.port}  ({'SIMULATOR' if a.sim else 'Deriv demo'})")
-    uvicorn.run(create_app(a.sim, a.speed), host="127.0.0.1", port=a.port, log_level="warning")
+    print(f"Digit Bot UI: http://{a.host}:{a.port}  ({'SIMULATOR' if a.sim else 'Deriv demo'})")
+    uvicorn.run(create_app(a.sim, a.speed), host=a.host, port=a.port, log_level="warning",
+                proxy_headers=a.behind_proxy, forwarded_allow_ips="*" if a.behind_proxy else None)
