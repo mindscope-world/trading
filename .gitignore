@@ -8,3 +8,4 @@ users.db
 .data_key
 
 !.env.example
+strategies/*.csv
