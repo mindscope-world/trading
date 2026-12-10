@@ -68,6 +68,15 @@ class Auth:
             db.execute("""CREATE TABLE IF NOT EXISTS otps(
                 email TEXT PRIMARY KEY, code_hash TEXT NOT NULL, expires REAL NOT NULL,
                 tries INTEGER NOT NULL DEFAULT 0, sent_at REAL NOT NULL)""")
+            cols = {r[1] for r in db.execute("PRAGMA table_info(users)")}
+            if "suspended" not in cols:
+                db.execute("ALTER TABLE users ADD COLUMN suspended INTEGER NOT NULL DEFAULT 0")
+            if "epoch" not in cols:
+                db.execute("ALTER TABLE users ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0")
+            if "last_login" not in cols:
+                db.execute("ALTER TABLE users ADD COLUMN last_login REAL")
+            db.execute("""CREATE TABLE IF NOT EXISTS admin_log(
+                id INTEGER PRIMARY KEY, ts REAL NOT NULL, action TEXT NOT NULL, target TEXT, detail TEXT)""")
             db.execute("""CREATE TABLE IF NOT EXISTS deriv_creds(
                 user_id INTEGER PRIMARY KEY, blob TEXT NOT NULL, updated REAL NOT NULL)""")
         self.fernet = Fernet(self._load_data_key())
@@ -167,7 +176,11 @@ class Auth:
         return hmac.new(self.secret, f"{email}:{code}".encode(), hashlib.sha256).hexdigest()
 
     def make_session(self, uid):
-        body = base64.urlsafe_b64encode(json.dumps({"u": uid, "e": int(time.time()) + SESSION_TTL}).encode())
+        with self._db() as db:
+            row = db.execute("SELECT epoch FROM users WHERE id=?", (uid,)).fetchone()
+            db.execute("UPDATE users SET last_login=? WHERE id=?", (time.time(), uid))
+        body = base64.urlsafe_b64encode(json.dumps(
+            {"u": uid, "e": int(time.time()) + SESSION_TTL, "s": row["epoch"] if row else 0}).encode())
         sig = hmac.new(self.secret, body, hashlib.sha256).hexdigest()
         return f"{body.decode()}.{sig}"
 
@@ -186,6 +199,8 @@ class Auth:
                 row = db.execute("SELECT * FROM users WHERE id=? AND verified=1", (data["u"],)).fetchone()
         except Exception:
             return None
+        if row is None or row["suspended"] or data.get("s", 0) != row["epoch"]:
+            return None          # suspended, or "log out everywhere" was used since this cookie was issued
         return row
 
     # ------------------------------------------------------------ admin
@@ -217,9 +232,33 @@ class Auth:
         except Exception:
             return False
 
+    def get_user(self, uid):
+        with self._db() as db:
+            return db.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
+
+    def update_user(self, uid, **fields):
+        allowed = {"suspended", "verified", "pw_hash"}
+        assert set(fields) <= allowed
+        sets = ", ".join(f"{k}=?" for k in fields)
+        with self._db() as db:
+            db.execute(f"UPDATE users SET {sets} WHERE id=?", (*fields.values(), uid))
+
+    def bump_epoch(self, uid):
+        with self._db() as db:
+            db.execute("UPDATE users SET epoch=epoch+1 WHERE id=?", (uid,))
+
+    def audit(self, action, target="", detail=""):
+        with self._db() as db:
+            db.execute("INSERT INTO admin_log(ts,action,target,detail) VALUES(?,?,?,?)",
+                       (time.time(), action, target, detail))
+
+    def audit_rows(self, n=100):
+        with self._db() as db:
+            return [dict(r) for r in db.execute("SELECT ts,action,target,detail FROM admin_log ORDER BY id DESC LIMIT ?", (n,))]
+
     def list_users(self):
         with self._db() as db:
-            rows = db.execute("""SELECT u.id,u.email,u.verified,u.created,
+            rows = db.execute("""SELECT u.id,u.email,u.verified,u.created,u.suspended,u.last_login,
                 (u.google_sub IS NOT NULL) AS google, (u.pw_hash IS NOT NULL) AS password,
                 (c.user_id IS NOT NULL) AS has_creds
                 FROM users u LEFT JOIN deriv_creds c ON c.user_id=u.id ORDER BY u.created DESC""").fetchall()
@@ -402,6 +441,8 @@ def create_routes(app, here):
             row = db.execute("SELECT * FROM users WHERE email=?", (email,)).fetchone()
         stored = (row["pw_hash"] if row and row["pw_hash"] else None) or auth.hash_password("x" * 12)
         ok = await asyncio.to_thread(auth.check_password, pw, stored)     # same work for unknown users
+        if row and row["suspended"] and ok:
+            return json_err("This account is suspended. Contact the administrator.", 403)
         if not (row and row["pw_hash"] and ok and row["verified"]):
             if row and not row["verified"] and ok:
                 return json_err("Verify your email first: sign up again to get a new code.", 403)
@@ -459,6 +500,8 @@ def create_routes(app, here):
             return RedirectResponse("/login?err=google_failed")
         with auth._db() as db:
             row = db.execute("SELECT * FROM users WHERE email=?", (email,)).fetchone()
+            if row is not None and row["suspended"]:
+                return RedirectResponse("/login?err=suspended")
             if row is None:
                 cur = db.execute("INSERT INTO users(email,google_sub,verified,created) VALUES(?,?,1,?)",
                                  (email, sub, time.time()))

@@ -25,7 +25,7 @@ from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
 
 from auth import ID_RE, PAT_RE, create_routes
-from engine import Engine, SYMBOLS, get_ws_url
+from engine import DEFAULT_CONFIG, Engine, SYMBOLS, get_ws_url
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 load_dotenv(os.path.join(HERE, ".env"))
@@ -213,7 +213,9 @@ def create_app(sim, speed):
         except Exception:
             ok = False
         if not ok:
+            auth.audit("admin-login-failed", "", ip)
             return JSONResponse({"ok": False, "error": "Wrong admin username or password."}, status_code=401)
+        auth.audit("admin-login", "", ip)
         resp = JSONResponse({"ok": True})
         resp.set_cookie("admin_session", auth.make_admin_session(), max_age=8 * 3600, httponly=True,
                         samesite="strict", secure=request.url.scheme == "https", path="/")
@@ -225,42 +227,235 @@ def create_app(sim, speed):
         resp.delete_cookie("admin_session", path="/")
         return resp
 
-    @app.get("/api/admin/users")
-    async def admin_users(request: Request):
+    def admin_guard(request, post=False):
         if not admin_only(request):
             return JSONResponse({"error": "admin login required"}, status_code=401)
+        if post and not same_origin(request):
+            return JSONResponse({"ok": False, "error": "bad request"}, status_code=400)
+        return None
+
+    def mask(v):
+        return (v[:3] + "…" + v[-2:]) if v and len(v) > 6 else ("set" if v else "")
+
+    def engine_brief(hub):
+        if not hub:
+            return {"bot": "off", "mode": "", "connected": False, "balance": None, "currency": "",
+                    "pnl": 0, "trades": 0, "viewers": 0}
+        e = hub.engine
+        return {"bot": e.status(), "mode": e.mode, "connected": e.connected, "balance": e.balance,
+                "currency": e.currency, "pnl": round(e.pnl, 2), "trades": e.n_trades,
+                "viewers": len(hub.clients)}
+
+    def fmt_ts(t):
+        return time.strftime("%Y-%m-%d %H:%M", time.localtime(t)) if t else ""
+
+    def read_trade_files(uid, limit=200):
+        import csv
+        rows = []
+        d = os.path.join(HERE, "data", str(uid))
+        for mode in ("demo", "real", "sim"):
+            f = os.path.join(d, f"trades_{mode}.csv")
+            if os.path.exists(f):
+                try:
+                    with open(f, newline="") as fh:
+                        for r in csv.DictReader(fh):
+                            r["account"] = mode
+                            rows.append(r)
+                except OSError:
+                    pass
+        rows.sort(key=lambda r: r.get("time", ""))
+        return rows[-limit:]
+
+    @app.get("/api/admin/overview")
+    async def admin_overview(request: Request):
+        if (bad := admin_guard(request)):
+            return bad
+        users = auth.list_users()
+        engines = [engine_brief(h) for h in hubs.values()]
+        bal = {}
+        for h in hubs.values():
+            e = h.engine
+            if e.connected and e.balance is not None and e.mode == "real":
+                bal[e.currency] = round(bal.get(e.currency, 0) + e.balance, 2)
+        return {"ok": True, "users": len(users), "verified": sum(1 for u in users if u["verified"]),
+                "suspended": sum(1 for u in users if u["suspended"]),
+                "with_details": sum(1 for u in users if u["has_creds"]),
+                "bots": len(hubs), "max_bots": MAX_ENGINES,
+                "trading_now": sum(1 for e in engines if e["bot"] == "RUNNING"),
+                "connected": sum(1 for e in engines if e["connected"]),
+                "viewers": sum(e["viewers"] for e in engines),
+                "session_pnl": round(sum(e["pnl"] for e in engines), 2),
+                "session_trades": sum(e["trades"] for e in engines),
+                "real_balances": bal, "sim": sim}
+
+    @app.get("/api/admin/users")
+    async def admin_users(request: Request):
+        if (bad := admin_guard(request)):
+            return bad
         out = []
         for u in auth.list_users():
-            hub = hubs.get(u["id"])
-            e = hub.engine if hub else None
-            out.append({**u, "owner": auth.is_owner(u["email"]), "bot": (e.status() if e else "off"),
-                        "mode": (e.mode if e else ""), "viewers": (len(hub.clients) if hub else 0),
-                        "created": time.strftime("%Y-%m-%d %H:%M", time.localtime(u["created"]))})
+            out.append({**u, "owner": auth.is_owner(u["email"]), **engine_brief(hubs.get(u["id"])),
+                        "created": fmt_ts(u["created"]), "last_login": fmt_ts(u["last_login"])})
         return {"ok": True, "users": out, "engines": len(hubs), "max_engines": MAX_ENGINES}
+
+    @app.get("/api/admin/user/{uid}")
+    async def admin_user_detail(uid: int, request: Request):
+        if (bad := admin_guard(request)):
+            return bad
+        u = auth.get_user(uid)
+        if not u:
+            return JSONResponse({"error": "not found"}, status_code=404)
+        creds = auth.load_creds(uid) or {}
+        hub = hubs.get(uid)
+        e = hub.engine if hub else None
+        cfg = e.cfg if e else None
+        return {"ok": True, "id": uid, "email": u["email"], "verified": bool(u["verified"]),
+                "suspended": bool(u["suspended"]), "created": fmt_ts(u["created"]),
+                "last_login": fmt_ts(u["last_login"]), "owner": auth.is_owner(u["email"]),
+                "login": {"password": bool(u["pw_hash"]), "google": bool(u["google_sub"])},
+                "deriv": {"saved": bool(creds), "app_id": creds.get("app_id", ""),
+                          "token": "saved (hidden)" if creds.get("pat") else "",
+                          "account_demo": mask(creds.get("account_demo", "")),
+                          "account_real": mask(creds.get("account_real", "")),
+                          "uses_server_env": (not creds) and auth.is_owner(u["email"])},
+                "bot": engine_brief(hub),
+                "strategy": {"live": bool(e), "config": cfg if cfg else json.loads(json.dumps(DEFAULT_CONFIG)),
+                             "stats": e.stats() if e else None, "halted": e.halted if e else ""},
+                "position": e.position if e else None,
+                "recent_trades": list(e.trades)[-30:] if e else [],
+                "history": read_trade_files(uid, 200),
+                "log": [f"{time.strftime('%H:%M:%S', time.localtime(x['t']))} {x['tag']:<7} {x['text']}"
+                        for x in list(e.logbuf)[-60:]] if e else []}
+
+    @app.get("/api/admin/strategies")
+    async def admin_strategies(request: Request):
+        if (bad := admin_guard(request)):
+            return bad
+        rows = []
+        for u in auth.list_users():
+            hub = hubs.get(u["id"])
+            if not hub:
+                continue
+            e = hub.engine
+            c = e.cfg
+            rows.append({"id": u["id"], "email": u["email"], "bot": e.status(), "mode": e.mode,
+                         "stake": c["stake"], "rec_mult": c["rec_mult"], "rec_rounds": c["rec_rounds"],
+                         "cooldown": c["cooldown"], "loss_pause": c["loss_pause"],
+                         "max_trades": c["max_trades"], "loss_limit": c["loss_limit"],
+                         "rules": {k: (f"{'on' if v['on'] else 'off'} n={v['n']}") for k, v in c["rules"].items()},
+                         "markets_on": sum(1 for v in c["markets"].values() if v), "markets": len(c["markets"]),
+                         "stats": e.stats()})
+        return {"ok": True, "default": DEFAULT_CONFIG, "rows": rows}
+
+    @app.get("/api/admin/user/{uid}/trades.csv")
+    async def admin_user_trades(uid: int, request: Request):
+        if (bad := admin_guard(request)):
+            return bad
+        rows = read_trade_files(uid, 100000)
+        import csv, io
+        buf = io.StringIO()
+        w = csv.writer(buf)
+        w.writerow(["account", "time", "symbol", "rule", "barrier", "contract", "stake", "profit", "latency_ms", "ticks_late"])
+        for r in rows:
+            w.writerow([r.get("account"), r.get("time"), r.get("symbol"), r.get("rule"), r.get("barrier"),
+                        r.get("contract"), r.get("stake"), r.get("profit"), r.get("latency_ms"), r.get("ticks_late")])
+        auth.audit("export-trades", str(uid))
+        return PlainTextResponse(buf.getvalue(), media_type="text/csv", headers={
+            "Content-Disposition": f'attachment; filename="user{uid}_trades.csv"'})
+
+    @app.get("/api/admin/audit")
+    async def admin_audit(request: Request):
+        if (bad := admin_guard(request)):
+            return bad
+        return {"ok": True, "rows": [{**r, "ts": fmt_ts(r["ts"])} for r in auth.audit_rows(150)]}
+
+    @app.post("/api/admin/announce")
+    async def admin_announce(request: Request):
+        if (bad := admin_guard(request, True)):
+            return bad
+        try:
+            text = str((await request.json()).get("text", "")).strip()[:200]
+        except Exception:
+            text = ""
+        if not text:
+            return JSONResponse({"ok": False, "error": "Write a message first."}, status_code=400)
+        n = 0
+        for h in hubs.values():
+            if h.clients:
+                h.broadcast({"type": "alert", "level": "conn", "text": "Admin: " + text})
+                n += 1
+        auth.audit("announce", "", f"{text} (to {n} online users)")
+        return {"ok": True, "sent": n}
 
     @app.post("/api/admin/user/{uid}/{action}")
     async def admin_action(uid: int, action: str, request: Request):
-        if not admin_only(request):
-            return JSONResponse({"error": "admin login required"}, status_code=401)
-        if not same_origin(request):
-            return JSONResponse({"ok": False, "error": "bad request"}, status_code=400)
+        if (bad := admin_guard(request, True)):
+            return bad
+        u = auth.get_user(uid)
+        if not u:
+            return JSONResponse({"ok": False, "error": "User not found."}, status_code=404)
         hub = hubs.get(uid)
+        busy = bool(hub and hub.engine.busy)
+        label = u["email"]
+
+        def err(msg, code=409):
+            return JSONResponse({"ok": False, "error": msg}, status_code=code)
         if action == "stop-bot":
             if hub:
                 hub.engine.cmd_stop()
+            auth.audit(action, label)
+            return {"ok": True}
+        if action == "kill-bot":
+            if hub:
+                hub.engine.cmd_kill()
+            auth.audit(action, label)
+            return {"ok": True}
+        if action == "connect":      # starts their bot WITHOUT trading, so the balance can be read
+            h, problem = hub_for(u)
+            if h is None:
+                return err("This server is full." if problem == "busy" else "Could not start.")
+            auth.audit(action, label)
             return {"ok": True}
         if action == "clear-details":
-            if hub and hub.engine.busy:
-                return JSONResponse({"ok": False, "error": "A trade is open for this user. Stop the bot first."}, status_code=409)
+            if busy:
+                return err("A trade is open for this user. Stop the bot first.")
             auth.clear_creds(uid)
             await drop_hub(uid)
+            auth.audit(action, label)
             return {"ok": True}
+        if action in ("suspend", "unsuspend"):
+            if action == "suspend":
+                if busy:
+                    return err("A trade is open for this user. Stop the bot first.")
+                auth.update_user(uid, suspended=1)
+                auth.bump_epoch(uid)
+                await drop_hub(uid)
+            else:
+                auth.update_user(uid, suspended=0)
+            auth.audit(action, label)
+            return {"ok": True}
+        if action == "logout-everywhere":
+            auth.bump_epoch(uid)
+            auth.audit(action, label)
+            return {"ok": True}
+        if action == "verify":
+            auth.update_user(uid, verified=1)
+            auth.audit(action, label)
+            return {"ok": True}
+        if action == "reset-password":
+            import secrets as _s
+            temp = _s.token_urlsafe(9)
+            auth.update_user(uid, pw_hash=await asyncio.to_thread(auth.hash_password, temp))
+            auth.bump_epoch(uid)
+            auth.audit(action, label)
+            return {"ok": True, "temp_password": temp}
         if action == "delete":
-            if hub and hub.engine.busy:
-                return JSONResponse({"ok": False, "error": "A trade is open for this user. Stop the bot first."}, status_code=409)
+            if busy:
+                return err("A trade is open for this user. Stop the bot first.")
             await drop_hub(uid)
+            auth.audit(action, label)
             return {"ok": auth.delete_user(uid)}
-        return JSONResponse({"ok": False, "error": "unknown action"}, status_code=404)
+        return err("unknown action", 404)
 
     @app.get("/settings")
     async def settings_page():

@@ -8,79 +8,198 @@
 :root{--bg:#070b14;--card:#0c1322;--card2:#101a2e;--bd:#1a2640;--tx:#cfd8ea;--dim:#6b7a99;--teal:#2dd4bf;--red:#f43f5e;--green:#22c55e;--amber:#fbbf24;
   --mono:ui-monospace,"JetBrains Mono","SF Mono",Menlo,Consolas,"DejaVu Sans Mono",monospace}
 *{box-sizing:border-box}
-body{background:var(--bg);color:var(--tx);font:13px/1.5 var(--mono);margin:0;padding:16px}
-.box{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:20px;max-width:1100px;margin:0 auto}
-.brand{font-weight:700;letter-spacing:.08em;font-size:16px}.brand b{color:var(--teal)}
-.dim{color:var(--dim)} .err{color:var(--red)} .ok{color:var(--green)}
-label{display:block;color:var(--dim);font-size:11px;margin:10px 0 4px}
-input{width:100%;padding:9px 10px;background:var(--bg);border:1px solid var(--bd);border-radius:8px;color:var(--tx);font:inherit}
-button{padding:7px 11px;border-radius:8px;border:1px solid var(--bd);background:var(--card2);color:var(--tx);font:inherit;cursor:pointer}
-button.go{background:var(--teal);color:#04201c;border:0;font-weight:700;width:100%;margin-top:14px;padding:10px}
-button.danger{color:var(--red)}
-#login{max-width:340px;margin:60px auto 0}
-#panel{display:none}
-.top{display:flex;align-items:center;gap:12px;margin-bottom:12px;flex-wrap:wrap}
+body{background:var(--bg);color:var(--tx);font:13px/1.5 var(--mono);margin:0}
+header{display:flex;align-items:center;gap:14px;padding:10px 16px;border-bottom:1px solid var(--bd);background:var(--card);flex-wrap:wrap}
+.brand{font-weight:700;letter-spacing:.08em;font-size:15px}.brand b{color:var(--teal)}
 .sp{flex:1}
-table{width:100%;border-collapse:collapse;margin-top:8px}
-th,td{padding:7px 8px;border-bottom:1px solid var(--bd);text-align:left;white-space:nowrap}
+nav{display:flex;gap:4px;flex-wrap:wrap}
+nav button{background:none;border:1px solid transparent;color:var(--dim)}
+nav button.on{color:var(--tx);border-color:var(--teal)}
+main{padding:16px;max-width:1280px;margin:0 auto}
+.dim{color:var(--dim)} .err{color:var(--red)} .ok{color:var(--green)} .warn{color:var(--amber)}
+label{display:block;color:var(--dim);font-size:11px;margin:10px 0 4px}
+input,textarea{width:100%;padding:8px 10px;background:var(--bg);border:1px solid var(--bd);border-radius:8px;color:var(--tx);font:inherit}
+input:focus,textarea:focus{outline:none;border-color:var(--teal)}
+button{padding:6px 11px;border-radius:8px;border:1px solid var(--bd);background:var(--card2);color:var(--tx);font:inherit;cursor:pointer}
+button:disabled{opacity:.45;cursor:default}
+button.go{background:var(--teal);color:#04201c;border:0;font-weight:700}
+button.danger{color:var(--red)}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:14px;margin-bottom:14px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:10px}
+.stat{background:var(--card2);border:1px solid var(--bd);border-radius:10px;padding:10px 12px}
+.stat .n{font-size:20px;font-weight:700}.stat .l{color:var(--dim);font-size:11px}
+table{width:100%;border-collapse:collapse}
+th,td{padding:6px 8px;border-bottom:1px solid var(--bd);text-align:left;white-space:nowrap}
 th{color:var(--dim);font-size:11px;font-weight:600}
+tr.click{cursor:pointer}tr.click:hover{background:var(--card2)}
 .wrap{overflow-x:auto}
 .tag{padding:1px 7px;border:1px solid var(--bd);border-radius:999px;font-size:11px}
-.msg{min-height:18px;margin-top:8px}
+.tag.red{color:var(--red);border-color:var(--red)}.tag.green{color:var(--green);border-color:var(--green)}.tag.amber{color:var(--amber);border-color:var(--amber)}
+.msg{min-height:20px;margin:6px 0}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+@media(max-width:800px){.two{grid-template-columns:1fr}}
+pre{background:var(--bg);border:1px solid var(--bd);border-radius:8px;padding:8px;max-height:260px;overflow:auto;margin:6px 0;white-space:pre-wrap;font-size:12px}
+.kv{display:grid;grid-template-columns:150px 1fr;gap:4px 10px}.kv div:nth-child(odd){color:var(--dim)}
+.actions{display:flex;gap:6px;flex-wrap:wrap;margin-top:10px}
+#login{max-width:340px;margin:70px auto 0}
+.hide{display:none}
 </style>
 </head>
 <body>
-<div class="box">
-  <div class="top"><div class="brand">DIGIT<b>BOT</b> <span class="dim">/ admin</span></div><span class="sp"></span>
-    <a id="back" href="/" class="dim" style="display:none">← bot</a><button id="out" style="display:none">Log out</button></div>
-
-  <form id="login">
+<header>
+  <div class="brand">DIGIT<b>BOT</b> <span class="dim">/ admin</span></div>
+  <nav id="nav" class="hide">
+    <button data-t="overview" class="on">Overview</button><button data-t="users">Users</button>
+    <button data-t="strategies">Strategies</button><button data-t="announce">Announce</button><button data-t="audit">Audit log</button>
+  </nav>
+  <span class="sp"></span>
+  <a id="back" href="/" class="dim hide">← bot</a><button id="out" class="hide">Log out</button>
+</header>
+<main>
+  <form id="login" class="card">
     <label for="u">Admin username</label><input id="u" autocomplete="username" required>
     <label for="p">Admin password</label><input id="p" type="password" autocomplete="current-password" required>
-    <button class="go" type="submit">Log in</button>
+    <button class="go" type="submit" style="width:100%;margin-top:14px;padding:10px">Log in</button>
   </form>
-
-  <div id="panel">
-    <div class="dim" id="sum"></div>
-    <div class="wrap"><table><thead><tr><th>Email</th><th>Signed up</th><th>Verified</th><th>Login</th><th>Deriv details</th><th>Bot</th><th>Tabs</th><th></th></tr></thead><tbody id="rows"></tbody></table></div>
-  </div>
   <div class="msg" id="msg"></div>
-</div>
+
+  <section id="t-overview" class="hide"><div class="grid" id="ov"></div>
+    <div class="card" style="margin-top:14px"><b>Real-money balances</b> <span class="dim">(only users whose bot is connected on a REAL account right now)</span><div id="bal" class="dim" style="margin-top:6px"></div></div></section>
+
+  <section id="t-users" class="hide">
+    <div class="card"><input id="q" placeholder="Search by email…"><div class="wrap" style="margin-top:8px"><table><thead><tr>
+      <th>Email</th><th>Status</th><th>Signed up</th><th>Last login</th><th>Login</th><th>Deriv</th><th>Bot</th><th>Balance</th><th>Session P/L</th></tr></thead><tbody id="rows"></tbody></table></div></div>
+    <div id="detail" class="card hide"></div>
+  </section>
+
+  <section id="t-strategies" class="hide">
+    <div class="card"><b>Default strategy</b> <span class="dim">(what every new bot starts with)</span><pre id="defcfg"></pre></div>
+    <div class="card"><b>Live strategies</b> <span class="dim">(bots running now; saved only while a user's bot is on)</span>
+      <div class="wrap"><table><thead><tr><th>User</th><th>Bot</th><th>Stake</th><th>Recovery</th><th>Cooldown</th><th>Pause</th><th>Max trades</th><th>Loss limit</th><th>Rules</th><th>Markets</th><th>Trades</th><th>W/L</th><th>P/L</th></tr></thead><tbody id="srows"></tbody></table></div></div>
+  </section>
+
+  <section id="t-announce" class="hide"><div class="card"><b>Message to everyone online</b>
+    <div class="dim">Appears as a banner for users with the dashboard open right now.</div>
+    <textarea id="ann" rows="3" maxlength="200" placeholder="e.g. Maintenance in 10 minutes"></textarea>
+    <div class="actions"><button class="go" id="annGo">Send</button></div></div></section>
+
+  <section id="t-audit" class="hide"><div class="card"><b>Admin activity</b>
+    <div class="wrap"><table><thead><tr><th>Time</th><th>Action</th><th>Target</th><th>Detail</th></tr></thead><tbody id="arows"></tbody></table></div></div></section>
+</main>
 <script>
 const $=id=>document.getElementById(id);
 const say=(t,ok)=>{$("msg").textContent=t||"";$("msg").className="msg "+(ok?"ok":"err")};
-const esc=s=>String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-async function post(url,body){const r=await fetch(url,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body||{})});let d={};try{d=await r.json()}catch(e){}return{ok:r.ok&&d.ok!==false,d,status:r.status}}
-function show(on){$("login").style.display=on?"none":"block";$("panel").style.display=on?"block":"none";$("out").style.display=on?"":"none";$("back").style.display=on?"":"none"}
-async function load(){
-  const r=await fetch("/api/admin/users");
-  if(r.status===401)return show(false);
-  const d=await r.json();show(true);
-  $("sum").textContent=d.users.length+" users · "+d.engines+"/"+d.max_engines+" bots running";
-  $("rows").innerHTML=d.users.map(u=>`<tr>
-    <td>${esc(u.email)}${u.owner?' <span class="tag">owner</span>':''}</td><td>${esc(u.created)}</td>
-    <td>${u.verified?'<span class="ok">yes</span>':'<span class="dim">no</span>'}</td>
+const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const money=(v,c)=>v==null?"-":Number(v).toFixed(2)+" "+(c||"");
+async function api(url,body){
+  const r=await fetch(url,body===undefined?{}:{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+  let d={};try{d=await r.json()}catch(e){}
+  if(r.status===401&&url!=="/api/admin/login"){setAuthed(false);}
+  return{ok:r.ok&&d.ok!==false,d,status:r.status};
+}
+let tab="overview",users=[],openId=null,timer=null;
+function setAuthed(on){
+  $("login").classList.toggle("hide",on);["nav","back","out"].forEach(i=>$(i).classList.toggle("hide",!on));
+  if(!on){document.querySelectorAll("main section").forEach(s=>s.classList.add("hide"));clearInterval(timer)}
+  else{show(tab);clearInterval(timer);timer=setInterval(()=>show(tab,true),8000)}
+}
+function show(t,quiet){
+  tab=t;document.querySelectorAll("#nav button").forEach(b=>b.classList.toggle("on",b.dataset.t===t));
+  document.querySelectorAll("main section").forEach(s=>s.classList.toggle("hide",s.id!=="t-"+t));
+  ({overview:loadOverview,users:loadUsers,strategies:loadStrategies,announce:()=>{},audit:loadAudit})[t](quiet);
+}
+$("nav").onclick=e=>{const b=e.target.closest("button");if(b){say("");show(b.dataset.t)}};
+
+async function loadOverview(){
+  const r=await api("/api/admin/overview");if(!r.ok)return;const d=r.d;
+  const S=(n,l,c)=>`<div class="stat"><div class="n ${c||""}">${esc(n)}</div><div class="l">${l}</div></div>`;
+  $("ov").innerHTML=S(d.users,"users")+S(d.verified,"verified")+S(d.suspended,"suspended",d.suspended?"warn":"")+S(d.with_details,"saved Deriv details")+
+    S(d.bots+" / "+d.max_bots,"bots running")+S(d.trading_now,"trading now",d.trading_now?"ok":"")+S(d.connected,"connected to Deriv")+S(d.viewers,"open tabs")+
+    S(d.session_trades,"session trades")+S(d.session_pnl,"session P/L (all bots)",d.session_pnl<0?"err":d.session_pnl>0?"ok":"");
+  const e=Object.entries(d.real_balances);$("bal").textContent=e.length?e.map(([c,v])=>v+" "+c).join("  ·  "):"none connected on a real account";
+}
+async function loadUsers(quiet){
+  const r=await api("/api/admin/users");if(!r.ok)return;users=r.d.users;renderRows();
+  if(openId&&!quiet)openUser(openId);else if(openId)refreshDetail();
+}
+function renderRows(){
+  const q=$("q").value.trim().toLowerCase();
+  $("rows").innerHTML=users.filter(u=>!q||u.email.toLowerCase().includes(q)).map(u=>`<tr class="click" data-id="${u.id}">
+    <td>${esc(u.email)}${u.owner?' <span class="tag">owner</span>':''}</td>
+    <td>${u.suspended?'<span class="tag red">suspended</span>':u.verified?'<span class="tag green">active</span>':'<span class="tag amber">unverified</span>'}</td>
+    <td>${esc(u.created)}</td><td>${esc(u.last_login)||'<span class="dim">never</span>'}</td>
     <td>${[u.password?'password':'',u.google?'google':''].filter(Boolean).join(' + ')||'-'}</td>
     <td>${u.has_creds?'saved':'<span class="dim">none</span>'}</td>
-    <td>${esc(u.bot)}${u.mode&&u.bot!=='off'?' <span class="dim">'+esc(u.mode)+'</span>':''}</td><td>${u.viewers}</td>
-    <td>
-      <button data-a="stop-bot" data-id="${u.id}">Stop bot</button>
-      <button data-a="clear-details" data-id="${u.id}" ${u.has_creds?'':'disabled'}>Clear Deriv details</button>
-      <button class="danger" data-a="delete" data-id="${u.id}" data-email="${esc(u.email)}">Delete</button></td></tr>`).join("");
+    <td>${esc(u.bot)}${u.bot!=='off'&&u.mode?' <span class="dim">'+esc(u.mode)+'</span>':''}</td>
+    <td>${u.connected?esc(money(u.balance,u.currency)):'<span class="dim">-</span>'}</td>
+    <td class="${u.pnl<0?'err':u.pnl>0?'ok':''}">${u.bot==='off'?'<span class="dim">-</span>':u.pnl}</td></tr>`).join("")||'<tr><td colspan="9" class="dim">No users.</td></tr>';
 }
-$("rows").onclick=async e=>{
-  const b=e.target.closest("button[data-a]");if(!b||b.disabled)return;
-  const a=b.dataset.a;
-  if(a==="delete"&&!confirm("Delete "+b.dataset.email+"? Their account and saved Deriv details are removed. Trade history files are kept."))return;
-  if(a==="clear-details"&&!confirm("Clear this user's saved Deriv details?"))return;
-  const r=await post("/api/admin/user/"+b.dataset.id+"/"+a);
-  say(r.ok?"Done.":(r.d.error||"Failed."),r.ok);load();
-};
+$("q").oninput=renderRows;
+$("rows").onclick=e=>{const tr=e.target.closest("tr[data-id]");if(tr)openUser(+tr.dataset.id)};
+
+let detailData=null;
+async function openUser(id){openId=id;await refreshDetail();$("detail").scrollIntoView({behavior:"smooth",block:"nearest"})}
+async function refreshDetail(){
+  const r=await api("/api/admin/user/"+openId);if(!r.ok){$("detail").classList.add("hide");openId=null;return}
+  detailData=r.d;renderDetail();
+}
+function renderDetail(){
+  const d=detailData,b=d.bot,st=d.strategy,c=st.config;
+  const kv=o=>'<div class="kv">'+Object.entries(o).map(([k,v])=>`<div>${esc(k)}</div><div>${v}</div>`).join("")+'</div>';
+  const rules=Object.entries(c.rules).map(([k,v])=>`${k}: ${v.on?'on':'off'}, n=${v.n}`).join(" · ");
+  const mk=Object.entries(c.markets).filter(([,v])=>v).length+" / "+Object.keys(c.markets).length+" markets on";
+  const hist=d.history.slice(-100).reverse().map(r=>`<tr><td>${esc(r.time)}</td><td>${esc(r.account)}</td><td>${esc(r.symbol)}</td><td>${esc(r.rule)}</td><td>${esc(r.stake)}</td><td class="${+r.profit<0?'err':'ok'}">${esc(r.profit)}</td></tr>`).join("");
+  const wins=st.stats?st.stats.wins+" W / "+st.stats.losses+" L":"-";
+  $("detail").classList.remove("hide");
+  $("detail").innerHTML=`<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><b style="font-size:15px">${esc(d.email)}</b>
+    ${d.owner?'<span class="tag">owner</span>':''}${d.suspended?'<span class="tag red">suspended</span>':d.verified?'<span class="tag green">active</span>':'<span class="tag amber">unverified</span>'}
+    <span class="sp"></span><button id="dClose">Close</button></div>
+  <div class="two" style="margin-top:12px">
+   <div><b>Account</b>${kv({"Signed up":esc(d.created),"Last login":esc(d.last_login)||"never","Login methods":[d.login.password?'password':'',d.login.google?'google':''].filter(Boolean).join(' + ')||'-'})}
+     <div style="margin-top:12px"><b>Deriv details</b></div>${kv({"Saved":d.deriv.saved?'yes':(d.deriv.uses_server_env?'no (uses server .env)':'no'),"App ID":esc(d.deriv.app_id)||"-","API token":esc(d.deriv.token)||"-","Demo account":esc(d.deriv.account_demo)||"-","Real account":esc(d.deriv.account_real)||"-"})}</div>
+   <div><b>Bot</b>${kv({"State":esc(b.bot)+(st.halted?' <span class="err">('+esc(st.halted)+')</span>':''),"Mode":esc(b.mode)||"-","Connected":b.connected?'<span class="ok">yes</span>':'no',
+      "Balance":b.connected?esc(money(b.balance,b.currency)):'<span class="dim">bot not connected</span>',"Session P/L":b.bot==='off'?'-':b.pnl,"Session trades":b.trades,"Wins / losses":wins,"Open tabs":b.viewers})}
+     <div style="margin-top:12px"><b>Strategy</b> ${st.live?'':'<span class="dim">(defaults: user\'s bot is off)</span>'}</div>${kv({"Stake":c.stake,"Recovery":"x"+c.rec_mult+" for "+c.rec_rounds+" trades","Cooldown / pause":c.cooldown+"s / "+c.loss_pause+"s","Limits":c.max_trades+" trades, $"+c.loss_limit+" loss","Rules":esc(rules),"Markets":mk})}</div></div>
+  <div class="actions">
+    <button id="aConnect" ${b.connected?'disabled':''} title="Starts their bot without trading, to read the balance">Load balance (connect)</button>
+    <button id="aStop" ${b.bot==='off'?'disabled':''}>Stop bot</button><button class="danger" id="aKill" ${b.bot==='off'?'disabled':''}>Kill bot</button>
+    <button id="aSusp" class="${d.suspended?'':'danger'}">${d.suspended?'Unsuspend':'Suspend'}</button>
+    <button id="aLogout">Log out everywhere</button><button id="aReset">Reset password</button>
+    <button id="aVerify" ${d.verified?'disabled':''}>Mark verified</button>
+    <button id="aClear" ${d.deriv.saved?'':'disabled'}>Clear Deriv details</button>
+    <button class="danger" id="aDel">Delete user</button>
+    <a href="/api/admin/user/${d.id}/trades.csv"><button type="button">Download trades CSV</button></a></div>
+  <div id="dMsg" class="msg"></div>
+  <div class="two"><div><b>Trade history</b> <span class="dim">(last 100 saved)</span><div class="wrap" style="max-height:260px;overflow:auto"><table><thead><tr><th>Time</th><th>Acct</th><th>Market</th><th>Rule</th><th>Stake</th><th>Profit</th></tr></thead><tbody>${hist||'<tr><td colspan="6" class="dim">No trades yet.</td></tr>'}</tbody></table></div></div>
+  <div><b>Bot log</b> <span class="dim">(live bots only)</span><pre>${esc(d.log.join("\n"))||"(no log: bot is off)"}</pre></div></div>`;
+  const act=async(a,ask,ok)=>{if(ask&&!confirm(ask))return;const r=await api("/api/admin/user/"+d.id+"/"+a,{});
+    const m=$("dMsg");m.textContent=r.ok?(ok?ok(r.d):"Done."):(r.d.error||"Failed.");m.className="msg "+(r.ok?"ok":"err");loadUsers(true);if(a!=="delete")setTimeout(refreshDetail,300)};
+  $("dClose").onclick=()=>{openId=null;$("detail").classList.add("hide")};
+  $("aConnect").onclick=()=>act("connect");$("aStop").onclick=()=>act("stop-bot");
+  $("aKill").onclick=()=>act("kill-bot","Press KILL for this user's bot?");
+  $("aSusp").onclick=()=>act(d.suspended?"unsuspend":"suspend",d.suspended?null:"Suspend "+d.email+"? They are logged out and their bot stops.");
+  $("aLogout").onclick=()=>act("logout-everywhere","Log "+d.email+" out of all devices?");
+  $("aReset").onclick=()=>act("reset-password","Reset the password for "+d.email+"? A temporary one is shown once.",x=>"Temporary password (shown once, share it privately): "+x.temp_password);
+  $("aVerify").onclick=()=>act("verify");$("aClear").onclick=()=>act("clear-details","Clear this user's saved Deriv details?");
+  $("aDel").onclick=async()=>{await act("delete","Delete "+d.email+"? The account and saved Deriv details are removed. Trade files stay on disk.");openId=null;$("detail").classList.add("hide")};
+}
+
+async function loadStrategies(){
+  const r=await api("/api/admin/strategies");if(!r.ok)return;
+  $("defcfg").textContent=JSON.stringify(r.d.default,null,1);
+  $("srows").innerHTML=r.d.rows.map(x=>`<tr><td>${esc(x.email)}</td><td>${esc(x.bot)} <span class="dim">${esc(x.mode)}</span></td><td>${x.stake}</td><td>x${x.rec_mult} / ${x.rec_rounds}</td><td>${x.cooldown}s</td><td>${x.loss_pause}s</td><td>${x.max_trades}</td><td>${x.loss_limit}</td>
+    <td>${Object.entries(x.rules).map(([k,v])=>k+" "+v).join("<br>")}</td><td>${x.markets_on}/${x.markets}</td><td>${x.stats.trades}</td><td>${x.stats.wins}/${x.stats.losses}</td><td class="${x.stats.pnl<0?'err':x.stats.pnl>0?'ok':''}">${x.stats.pnl}</td></tr>`).join("")||'<tr><td colspan="13" class="dim">No bots running right now.</td></tr>';
+}
+async function loadAudit(){
+  const r=await api("/api/admin/audit");if(!r.ok)return;
+  $("arows").innerHTML=r.d.rows.map(x=>`<tr><td>${esc(x.ts)}</td><td>${esc(x.action)}</td><td>${esc(x.target)}</td><td>${esc(x.detail)}</td></tr>`).join("")||'<tr><td colspan="4" class="dim">Nothing yet.</td></tr>';
+}
+$("annGo").onclick=async()=>{const r=await api("/api/admin/announce",{text:$("ann").value});say(r.ok?"Sent to "+r.d.sent+" online user(s).":(r.d.error||"Failed."),r.ok);if(r.ok)$("ann").value=""};
 $("login").onsubmit=async e=>{e.preventDefault();say("");
-  const r=await post("/api/admin/login",{username:$("u").value,password:$("p").value});
-  if(!r.ok)return say(r.d.error||"Login failed.");$("p").value="";load()};
-$("out").onclick=async()=>{await post("/api/admin/logout");show(false);say("")};
-load();setInterval(()=>{if($("panel").style.display==="block")load()},10000);
+  const r=await api("/api/admin/login",{username:$("u").value,password:$("p").value});
+  if(!r.ok)return say(r.d.error||"Login failed.");$("p").value="";setAuthed(true)};
+$("out").onclick=async()=>{await api("/api/admin/logout",{});setAuthed(false);say("")};
+api("/api/admin/overview").then(r=>{if(r.ok)setAuthed(true)});
 </script>
 </body>
 </html>

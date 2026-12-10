@@ -103,7 +103,7 @@ fetch("/api/auth/config").then(r=>r.json()).then(c=>{
   if(c.email==="console")$("consoleNote").style.display="block";
 });
 const ERR={google_failed:"Google sign-in failed. Try again.",google_not_configured:"Google sign-in is not set up on this server.",
-  not_allowed:"This Google account is not allowed on this server."};
+  not_allowed:"This Google account is not allowed on this server.",suspended:"This account is suspended. Contact the administrator."};
 const q=new URLSearchParams(location.search).get("err");if(q)say(ERR[q]||"Sign-in failed.");
 </script>
 </body>
