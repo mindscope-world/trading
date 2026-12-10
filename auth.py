@@ -80,7 +80,7 @@ class Auth:
             db.execute("""CREATE TABLE IF NOT EXISTS deriv_creds(
                 user_id INTEGER PRIMARY KEY, blob TEXT NOT NULL, updated REAL NOT NULL)""")
         self.fernet = Fernet(self._load_data_key())
-        if not os.environ.get("SMTP_HOST"):
+        if not os.environ.get("SMTP_HOST") and not os.environ.get("BREVO_API_KEY"):
             print("[auth] SMTP_HOST not set: verification codes will be printed here, not emailed.",
                   flush=True)
 
@@ -277,6 +277,22 @@ class Auth:
     # ------------------------------------------------------------ email
     @staticmethod
     def send_code(to, code):
+        # Hosts such as Render's free plan block SMTP ports, so an HTTPS email API is supported too.
+        api_key = os.environ.get("BREVO_API_KEY")
+        if api_key:
+            sender = os.environ.get("SMTP_FROM") or os.environ.get("SMTP_USER")
+            if not sender:
+                raise RuntimeError("BREVO_API_KEY is set but SMTP_FROM (the verified sender address) is not")
+            r = requests.post("https://api.brevo.com/v3/smtp/email", timeout=15,
+                              headers={"api-key": api_key, "accept": "application/json"},
+                              json={"sender": {"name": "Digit Bot", "email": sender},
+                                    "to": [{"email": to}], "subject": "Your Digit Bot verification code",
+                                    "textContent": f"Your Digit Bot verification code is {code}\n\n"
+                                                   f"It expires in {OTP_TTL // 60} minutes. "
+                                                   "If you did not sign up, ignore this email."})
+            if r.status_code >= 300:
+                raise RuntimeError(f"Brevo refused the email: HTTP {r.status_code} {r.text[:200]}")
+            return "brevo"
         host = os.environ.get("SMTP_HOST")
         if not host:
             print(f"[auth] SMTP not configured. Verification code for {to}: {code}", flush=True)
@@ -357,7 +373,7 @@ def create_routes(app, here, data_dir=None):
     @app.get("/api/auth/config")
     async def config():
         return {"google": bool(os.environ.get("GOOGLE_CLIENT_ID") and os.environ.get("GOOGLE_CLIENT_SECRET")),
-                "email": "smtp" if os.environ.get("SMTP_HOST") else "console"}
+                "email": "smtp" if (os.environ.get("SMTP_HOST") or os.environ.get("BREVO_API_KEY")) else "console"}
 
     @app.get("/api/auth/me")
     async def me(request: Request):
