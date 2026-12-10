@@ -60,13 +60,17 @@ CONTRACTS = {"over2": ("DIGITOVER", "2"), "under7": ("DIGITUNDER", "7"),
 SIM_UNAVAILABLE = {"1HZ15V", "1HZ30V", "1HZ90V"}
 
 
-def get_ws_url(mode: str) -> str:
-    account = (os.environ.get(f"DERIV_ACCOUNT_ID_{mode.upper()}")
-               or os.environ["DERIV_ACCOUNT_ID"])
+def get_ws_url(mode: str, creds: dict) -> str:
+    """One-time websocket URL for this user's own Deriv account.
+    creds = {"app_id", "pat", "account_demo", "account_real"}; nothing is read from the
+    environment, so one user can never trade on another user's account."""
+    account = creds.get("account_demo") if mode == "demo" else creds.get("account_real")
+    if not account:
+        raise RuntimeError(f"No {mode.upper()} account ID saved. Add it in Settings.")
     r = requests.post(
         f"{API_BASE}/trading/v1/options/accounts/{account}/otp",
-        headers={"Authorization": f"Bearer {os.environ['DERIV_PAT']}",
-                 "Deriv-App-ID": os.environ["DERIV_APP_ID"]},
+        headers={"Authorization": f"Bearer {creds['pat']}",
+                 "Deriv-App-ID": creds["app_id"]},
         timeout=15)
     r.raise_for_status()
     body = r.json()
@@ -74,7 +78,7 @@ def get_ws_url(mode: str) -> str:
     if not url or not urlparse(url).path.rstrip("/").endswith("/" + mode):
         raise RuntimeError(
             f"Refusing to connect: this account does not give a {mode.upper()} "
-            "websocket URL. Check the account ID in .env.")
+            "websocket URL. Check the account ID in Settings.")
     return url
 
 
@@ -143,8 +147,11 @@ def clean_patch(patch, cur):
 
 
 class Engine:
-    def __init__(self, emit, sim=False, sim_speed=1.0):
+    def __init__(self, emit, sim=False, sim_speed=1.0, creds=None, data_dir=None):
         self._emit = emit
+        self.creds = creds or {}
+        self.data_dir = data_dir or os.path.dirname(os.path.abspath(__file__))
+        os.makedirs(self.data_dir, exist_ok=True)
         self.sim = sim
         self.sim_speed = sim_speed
         self.mode = "demo"
@@ -276,7 +283,7 @@ class Engine:
             if not rows:
                 return self.log("ERROR", "save ticks: Deriv returned no ticks")
             name = f"ticks_{symbol}_{time.strftime('%Y%m%d_%H%M%S')}.csv"
-            path = os.path.join(os.path.dirname(os.path.abspath(__file__)), name)
+            path = os.path.join(self.data_dir, name)
             with open(path, "w", newline="") as fh:
                 w = csv.writer(fh)
                 w.writerow(["epoch", "time", "quote", "digit"])
@@ -385,6 +392,8 @@ class Engine:
         if mode == "real":
             if self.sim:
                 return self.log("ERROR", "the simulator is demo only")
+            if not self.creds.get("account_real"):
+                return self.log("ERROR", "real mode refused: no REAL account ID saved in Settings")
             if confirm != CONFIRM_PHRASE:
                 return self.log("ERROR", f"real mode refused: confirmation text must be {CONFIRM_PHRASE}")
         self.running = False
@@ -400,7 +409,7 @@ class Engine:
 
     # ------------------------------------------------------------ session
     def log_file(self):
-        return f"trades_{'sim' if self.sim else self.mode}.csv"
+        return os.path.join(self.data_dir, f"trades_{'sim' if self.sim else self.mode}.csv")
 
     def write_trade(self, row):
         try:
@@ -415,9 +424,21 @@ class Engine:
         except OSError as e:
             self.log("ERROR", f"trade log write failed: {e}")
 
+    def shutdown(self):
+        """Stop this engine for good (user removed, idle, or credentials changed)."""
+        self._shutdown = True
+        self.running = False
+        self._resume = False
+        self._wake.set()
+
     async def supervisor(self):
-        load_dotenv()
-        asyncio.create_task(self.heartbeat())
+        beat = asyncio.create_task(self.heartbeat())
+        try:
+            await self._supervise()
+        finally:
+            beat.cancel()
+
+    async def _supervise(self):
         while not self._shutdown:
             self._wake.clear()
             try:
@@ -470,7 +491,7 @@ class Engine:
         if self.sim:
             self.api = SimApi(self)
         else:
-            url = await asyncio.to_thread(get_ws_url, self.mode)
+            url = await asyncio.to_thread(get_ws_url, self.mode, self.creds)
             ws = await websockets.connect(url)
             self._conn_at = self._last_msg = time.time()
             self._max_lag = 0.0

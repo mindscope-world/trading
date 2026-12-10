@@ -3,3 +3,6 @@
 __pycache__/
 trades*.csv
 ticks_*.csv
+users.db
+.session_secret
+.data_key

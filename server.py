@@ -6,14 +6,12 @@ Local web server for the digit bot UI.
     python server.py --port 8000
 
 Binds to 127.0.0.1 only. The browser sends commands; it never sees the token and
-never talks to Deriv. Set UI_PASSWORD in .env to require a password (HTTP basic auth)
-if you ever expose the port (for example through an SSH tunnel to your phone).
+never talks to Deriv. Every page and the websocket need a login (email + code, or Google):
+see auth.py. Only emails in ALLOWED_EMAILS (.env) can sign up.
 """
 import argparse
 import asyncio
-import base64
 import datetime as dt
-import hmac
 import json
 import os
 import time
@@ -24,9 +22,10 @@ import requests
 import uvicorn
 from dotenv import load_dotenv
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
 
-from engine import Engine, SYMBOLS
+from auth import ID_RE, PAT_RE, create_routes
+from engine import Engine, SYMBOLS, get_ws_url
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 load_dotenv(os.path.join(HERE, ".env"))
@@ -77,52 +76,195 @@ def fetch_ticker():
     return items
 
 
-def create_app(sim, speed):
-    clients = {}      # websocket -> queue
+class Hub:
+    """One user's bot: its own Engine (own Deriv account, settings, trades), the browser tabs
+    watching it, and its supervisor task."""
 
-    def broadcast(ev):
+    def __init__(self, uid, sim, speed, creds):
+        self.uid, self.creds = uid, creds
+        self.clients = {}                      # websocket -> queue
+        self.idle_since = None
+        self.engine = Engine(self.broadcast, sim=sim, sim_speed=speed, creds=creds,
+                             data_dir=os.path.join(HERE, "data", str(uid)))
+        self.task = asyncio.create_task(self.engine.supervisor())
+
+    def broadcast(self, ev):
         data = json.dumps(ev)
-        for ws, q in list(clients.items()):
+        for ws, q in list(self.clients.items()):
             try:
                 q.put_nowait(data)
             except asyncio.QueueFull:
-                clients.pop(ws, None)
+                self.clients.pop(ws, None)
                 asyncio.create_task(ws.close())
 
-    engine = Engine(broadcast, sim=sim, sim_speed=speed)
+    async def stop(self):
+        self.engine.shutdown()
+        try:
+            await asyncio.wait_for(self.task, timeout=5)
+        except Exception:
+            self.task.cancel()
+
+
+MAX_ENGINES = int(os.environ.get("MAX_ENGINES", "25"))     # bots running at once on this server
+IDLE_SECONDS = 900                                          # an idle, stopped bot is shut down
+
+
+def create_app(sim, speed):
+    hubs = {}         # user id -> Hub
 
     @asynccontextmanager
     async def lifespan(app):
-        task = asyncio.create_task(engine.supervisor())
+        async def reaper():
+            while True:
+                await asyncio.sleep(60)
+                for uid, hub in list(hubs.items()):
+                    e = hub.engine
+                    if hub.clients or e.running or e.busy:
+                        hub.idle_since = None
+                    elif hub.idle_since is None:
+                        hub.idle_since = time.time()
+                    elif time.time() - hub.idle_since > IDLE_SECONDS:
+                        hubs.pop(uid, None)
+                        await hub.stop()
+        task = asyncio.create_task(reaper())
         yield
         task.cancel()
+        for hub in list(hubs.values()):
+            await hub.stop()
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
-    password = os.environ.get("UI_PASSWORD", "")
+    auth = create_routes(app, HERE)
 
-    def authed(headers):
-        if not password:
-            return True
-        h = headers.get("authorization", "")
-        if not h.lower().startswith("basic "):
-            return False
-        try:
-            given = base64.b64decode(h[6:]).decode().split(":", 1)[1]
-        except Exception:
-            return False
-        return hmac.compare_digest(given, password)
+    def creds_for(user):
+        """(creds, source): the user's own saved details; an owner with none saved falls back to
+        the server's .env. Nobody else can ever reach the .env credentials."""
+        c = auth.load_creds(user["id"])
+        if c:
+            return c, "account"
+        if auth.is_owner(user["email"]):
+            env = {"app_id": os.environ.get("DERIV_APP_ID"), "pat": os.environ.get("DERIV_PAT"),
+                   "account_demo": os.environ.get("DERIV_ACCOUNT_ID_DEMO"),
+                   "account_real": os.environ.get("DERIV_ACCOUNT_ID_REAL") or os.environ.get("DERIV_ACCOUNT_ID")}
+            if env["app_id"] and env["pat"] and (env["account_demo"] or env["account_real"]):
+                return env, "server"
+        return None, None
+
+    def hub_for(user):
+        """The user's running bot, started on first use. None when they have no Deriv details."""
+        hub = hubs.get(user["id"])
+        if hub:
+            return hub, None
+        creds, _ = creds_for(user)
+        if creds is None and not sim:
+            return None, "needs_setup"
+        if len(hubs) >= MAX_ENGINES:
+            return None, "busy"
+        hub = hubs[user["id"]] = Hub(user["id"], sim, speed, creds or {})
+        return hub, None
+
+    async def drop_hub(uid):
+        hub = hubs.pop(uid, None)
+        if hub:
+            hub.broadcast({"type": "settings_changed"})
+            await hub.stop()
+
+    def same_origin(request):
+        origin = request.headers.get("origin")
+        return not origin or urlparse(origin).netloc == request.headers.get("host")
 
     @app.middleware("http")
     async def guard(request: Request, call_next):
-        if not authed(request.headers):
-            return Response("Password required", status_code=401,
-                            headers={"WWW-Authenticate": 'Basic realm="Digit Bot"'})
-        return await call_next(request)
+        p = request.url.path
+        if p == "/login" or p.startswith("/api/auth/") or p.startswith("/auth/google"):
+            return await call_next(request)
+        user = auth.user_from_cookies(request.cookies)
+        if user:
+            request.state.user = user
+            return await call_next(request)
+        if p.startswith("/api/"):
+            return JSONResponse({"error": "login required"}, status_code=401)
+        return RedirectResponse("/login")
 
     @app.get("/")
     async def index():
         return FileResponse(os.path.join(HERE, "ui", "index.html"),
                             headers={"Cache-Control": "no-store"})
+
+    @app.get("/settings")
+    async def settings_page():
+        return FileResponse(os.path.join(HERE, "ui", "settings.html"),
+                            headers={"Cache-Control": "no-store"})
+
+    # ---------------------------------------------------------------- Deriv details
+    @app.get("/api/settings")
+    async def get_settings(request: Request):
+        user = request.state.user
+        mine = auth.load_creds(user["id"])
+        creds, src = creds_for(user)
+        shown = mine or {}
+        return {"ok": True, "source": src, "pat_set": bool(mine and mine.get("pat")),
+                "app_id": shown.get("app_id", ""), "account_demo": shown.get("account_demo", ""),
+                "account_real": shown.get("account_real", ""), "owner": auth.is_owner(user["email"]),
+                "email": user["email"]}
+
+    @app.post("/api/settings")
+    async def save_settings(request: Request):
+        user = request.state.user
+        if "application/json" not in request.headers.get("content-type", "") or not same_origin(request):
+            return JSONResponse({"ok": False, "error": "bad request"}, status_code=400)
+        try:
+            d = await request.json()
+        except Exception:
+            return JSONResponse({"ok": False, "error": "bad request"}, status_code=400)
+
+        def bad(msg, code=400):
+            return JSONResponse({"ok": False, "error": msg}, status_code=code)
+        old = auth.load_creds(user["id"]) or {}
+        app_id = str(d.get("app_id", "")).strip()
+        pat = str(d.get("pat", "")).strip() or old.get("pat", "")
+        demo = str(d.get("account_demo", "")).strip()
+        real = str(d.get("account_real", "")).strip()
+        if not ID_RE.match(app_id):
+            return bad("App ID: letters, digits, - and _ only.")
+        if not PAT_RE.match(pat):
+            return bad("Enter your Deriv API token (it is stored encrypted and never shown again).")
+        if not (demo or real):
+            return bad("Enter at least your DEMO account ID.")
+        for label, v in (("Demo account ID", demo), ("Real account ID", real)):
+            if v and not ID_RE.match(v):
+                return bad(f"{label}: letters, digits, - and _ only.")
+        hub = hubs.get(user["id"])
+        if hub and (hub.engine.busy or hub.engine.running):
+            return bad("Stop the bot first (and wait for any open trade to settle), then save.", 409)
+        creds = {"app_id": app_id, "pat": pat, "account_demo": demo, "account_real": real}
+        for mode, acct in (("demo", demo), ("real", real)):          # prove the details work first
+            if not acct:
+                continue
+            try:
+                await asyncio.to_thread(get_ws_url, mode, creds)
+            except requests.HTTPError as e:
+                code = e.response.status_code if e.response is not None else "?"
+                return bad(f"Deriv rejected the {mode.upper()} details (HTTP {code}). "
+                           "Check the App ID, token and account ID.")
+            except requests.RequestException:
+                return bad("Could not reach Deriv to check the details. Try again.", 502)
+            except RuntimeError as e:
+                return bad(str(e))
+        auth.save_creds(user["id"], creds)
+        await drop_hub(user["id"])
+        return {"ok": True}
+
+    @app.post("/api/settings/clear")
+    async def clear_settings(request: Request):
+        user = request.state.user
+        if not same_origin(request):
+            return JSONResponse({"ok": False, "error": "bad request"}, status_code=400)
+        hub = hubs.get(user["id"])
+        if hub and (hub.engine.busy or hub.engine.running):
+            return JSONResponse({"ok": False, "error": "Stop the bot first."}, status_code=409)
+        auth.clear_creds(user["id"])
+        await drop_hub(user["id"])
+        return {"ok": True}
 
     @app.get("/api/ticker")
     async def ticker():
@@ -134,32 +276,35 @@ def create_app(sim, speed):
         return JSONResponse({"items": _ticker_cache["data"], "display_only": True})
 
     @app.get("/api/export/log")
-    async def export_log():
+    async def export_log(request: Request):
+        hub = hubs.get(request.state.user["id"])
         lines = []
-        for e in engine.logbuf:
+        for e in (hub.engine.logbuf if hub else []):
             t = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(e["t"]))
             lines.append(f"{t} {e['tag']:<7} {e['text']}")
         return PlainTextResponse("\n".join(lines) + "\n", headers={
             "Content-Disposition": 'attachment; filename="digitbot_log.txt"'})
 
     @app.get("/api/ticks/{name}")
-    async def get_ticks(name: str):
+    async def get_ticks(name: str, request: Request):
         import re
-        if not re.fullmatch(r"ticks_[A-Za-z0-9_]+_\d{8}_\d{6}\.csv", name):
+        hub = hubs.get(request.state.user["id"])
+        if not hub or not re.fullmatch(r"ticks_[A-Za-z0-9_]+_\d{8}_\d{6}\.csv", name):
             return PlainTextResponse("not found", status_code=404)
-        f = os.path.join(HERE, name)
+        f = os.path.join(hub.engine.data_dir, name)          # only this user's own folder
         if not os.path.exists(f):
             return PlainTextResponse("not found", status_code=404)
         return FileResponse(f, media_type="text/csv", filename=name)
 
     @app.get("/api/export/trades")
-    async def export_trades():
-        f = os.path.join(HERE, engine.log_file())
-        body = open(f).read() if os.path.exists(f) else "time,symbol,rule,barrier,contract,stake,profit,latency_ms,ticks_late\n"
+    async def export_trades(request: Request):
+        hub = hubs.get(request.state.user["id"])
+        f = hub.engine.log_file() if hub else ""
+        body = open(f).read() if f and os.path.exists(f) else "time,symbol,rule,barrier,contract,stake,profit,latency_ms,ticks_late\n"
         return PlainTextResponse(body, media_type="text/csv", headers={
             "Content-Disposition": 'attachment; filename="digitbot_trades.csv"'})
 
-    def run_text_command(text):
+    def run_text_command(engine, text):
         parts = text.strip().split()
         if not parts:
             return
@@ -199,9 +344,15 @@ def create_app(sim, speed):
         origin = ws.headers.get("origin")
         if origin and urlparse(origin).netloc != ws.headers.get("host"):
             return await ws.close(code=1008)      # blocks other web pages from driving the bot
-        if not authed(ws.headers):
+        user = auth.user_from_cookies(ws.cookies)
+        if not user:
             return await ws.close(code=1008)
         await ws.accept()
+        hub, problem = hub_for(user)
+        if hub is None:
+            await ws.send_text(json.dumps({"type": problem}))
+            return await ws.close(code=1000)
+        engine, clients = hub.engine, hub.clients
         q = asyncio.Queue(maxsize=5000)
         clients[ws] = q
         await ws.send_text(json.dumps(engine.snapshot()))
@@ -227,7 +378,7 @@ def create_app(sim, speed):
                 elif t == "save_ticks":
                     asyncio.create_task(engine.save_ticks(str(msg.get("symbol", ""))))
                 elif t == "cmd":
-                    run_text_command(str(msg.get("text", ""))[:200])
+                    run_text_command(engine, str(msg.get("text", ""))[:200])
         except (WebSocketDisconnect, RuntimeError):
             pass
         except Exception as e:
