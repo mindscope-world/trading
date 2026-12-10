@@ -246,7 +246,8 @@ class Engine:
                 "paused_until": self.paused_until, "recovery_left": self.recovery_left,
                 "rec_rounds": self.cfg["rec_rounds"], "busy": self.busy,
                 "position": self.position, "rtt_ms": self.rtt_ms,
-                "stats": self.stats(), "cfg_pending": bool(self.cfg_pending)}
+                "stats": self.stats(), "cfg_pending": bool(self.cfg_pending),
+                "needs_setup": self.needs_setup()}
 
     def push_state(self):
         self.emit(self.state())
@@ -312,6 +313,8 @@ class Engine:
 
     def cmd_start(self):
         if not self.connected:
+            if self.needs_setup():
+                return self.log("ERROR", f"cannot start: add your {self.mode.upper()} Deriv details in Settings first")
             return self.log("ERROR", "cannot start: not connected to Deriv")
         if not any(self.cfg["markets"][s] and self.market_status[s] == "ok" for s in SYMBOLS):
             return self.log("ERROR", "cannot start: no tradable market selected")
@@ -438,9 +441,22 @@ class Engine:
         finally:
             beat.cancel()
 
+    def needs_setup(self):
+        acct = self.creds.get("account_demo") if self.mode == "demo" else self.creds.get("account_real")
+        return (not self.sim) and not (self.creds.get("pat") and self.creds.get("app_id") and acct)
+
     async def _supervise(self):
         while not self._shutdown:
             self._wake.clear()
+            if self.needs_setup():
+                # No Deriv details saved for this mode: the dashboard still works, nothing connects.
+                self.connected = False
+                self.push_state()
+                try:
+                    await asyncio.wait_for(self._wake.wait(), timeout=30)
+                except asyncio.TimeoutError:
+                    pass
+                continue
             try:
                 await self.session()
             except asyncio.CancelledError:

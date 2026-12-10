@@ -155,8 +155,6 @@ def create_app(sim, speed):
         if hub:
             return hub, None
         creds, _ = creds_for(user)
-        if creds is None and not sim:
-            return None, "needs_setup"
         if len(hubs) >= MAX_ENGINES:
             return None, "busy"
         hub = hubs[user["id"]] = Hub(user["id"], sim, speed, creds or {})

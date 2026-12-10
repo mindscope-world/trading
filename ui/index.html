@@ -394,7 +394,6 @@ function connect(){
 }
 function handle(m){
   switch(m.type){
-    case "needs_setup": location.href="/settings";break;
     case "settings_changed": location.reload();break;
     case "busy": showBanner("conn","This server is full right now. Try again in a few minutes.");break;
     case "snapshot": {
@@ -406,6 +405,7 @@ function handle(m){
       buildLeft();buildSelect();renderAll();
       $("log").innerHTML="";m.log.forEach(l=>addLog(l,true));scrollLog(true);
       if(S.st.mode==="real")showBanner("real","REAL MONEY ACCOUNT CONNECTED");
+      else if(S.st.needs_setup)setupReminder();
       break}
     case "ticks_saved": {const a=document.createElement("a");a.href="/api/ticks/"+m.file;a.download=m.file;a.click();break}
     case "state": S.st=m;renderHeader();renderPos();renderStats();renderLeftState();break;
@@ -424,6 +424,10 @@ function handle(m){
 /* ------------------------------------------------------------ banner */
 const banner={kind:""};
 function showBanner(kind,txt){banner.kind=kind;const b=$("banner");b.className="show "+kind;$("bannerTxt").textContent=(kind==="halt"?"HALT: ":kind==="unknown"?"UNKNOWN OUTCOME: ":kind==="conn"?"CONNECTION: ":"")+txt}
+function setupReminder(){
+  const b=$("banner");banner.kind="setup";b.className="show conn";
+  $("bannerTxt").innerHTML='Reminder: add your Deriv account details to start trading. <a href="/settings" style="color:inherit;text-decoration:underline">Open Settings</a>';
+}
 function hideBanner(){banner.kind="";$("banner").className=""}
 $("bannerX").onclick=hideBanner;
 

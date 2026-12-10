@@ -419,7 +419,10 @@ def create_routes(app, here):
             else:      # Google vouches for the email, so it also completes an unfinished email signup
                 if row["google_sub"] and row["google_sub"] != sub:
                     return RedirectResponse("/login?err=google_failed")
-                db.execute("UPDATE users SET google_sub=?, verified=1 WHERE id=?", (sub, row["id"]))
+                # An unverified row may have been pre-registered by someone else with their own
+                # password: drop it, so only the real owner of the email (Google) can get in.
+                db.execute("UPDATE users SET google_sub=?, verified=1, "
+                           "pw_hash=CASE WHEN verified=1 THEN pw_hash ELSE NULL END WHERE id=?", (sub, row["id"]))
                 uid = row["id"]
         resp = with_session(RedirectResponse("/"), request, uid)
         resp.delete_cookie("oauth_state", path="/")
